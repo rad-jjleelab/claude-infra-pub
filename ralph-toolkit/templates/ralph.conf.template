@@ -1,0 +1,54 @@
+# hpc/ralph.conf — Ralph Wiggum per-project knobs (ralph-toolkit).
+#
+# Bash key=value. Sourced at runtime by supervisor.sh, sync-sandbox.sh, and
+# .devcontainer/postCreate.sh so those scripts stay VERBATIM across projects
+# (copy-not-symlink; re-synced by ralph-toolkit-sync.sh). This file is the
+# per-project source of truth and is NEVER overwritten by sync — same
+# partition discipline as hpc/project.conf.
+#
+# Overlap with hpc/project.conf is REUSED, not duplicated: this file sources
+# project.conf first and only fills knobs project.conf doesn't carry. If a
+# project has no hpc/project.conf, the fallbacks below still yield a working
+# config.
+#
+# Every value uses ${VAR:-default} so an env-var override at the call site
+# wins (e.g. `CONDA_ENV_NAME=foo ./supervisor.sh ...`).
+
+# ── Reuse hpc/project.conf for the shared knobs (CONDA_ENV, PYTHON_PKG, …) ────
+_RALPH_CONF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd 2>/dev/null || echo .)"
+if [ -f "${_RALPH_CONF_DIR}/project.conf" ]; then
+    . "${_RALPH_CONF_DIR}/project.conf"
+fi
+
+# ── Identity (derived from the repo; overridable) ────────────────────────────
+PROJECT_NAME="${PROJECT_NAME:-__PROJECT_NAME__}"
+REPO_BASENAME="${REPO_BASENAME:-__REPO_BASENAME__}"
+PACKAGE_NAME="${PACKAGE_NAME:-${PYTHON_PKG:-__PACKAGE_NAME__}}"
+
+# ── Conda env: REUSE project.conf::CONDA_ENV where present ────────────────────
+CONDA_ENV_NAME="${CONDA_ENV_NAME:-${CONDA_ENV:-__CONDA_ENV__}}"
+
+# ── Host-profile env var: bound to the ecosystem-canonical name (plan R6) ─────
+# Ralph scripts hardcode BRAINSMASH_HOST_PROFILE because it is constant across
+# every Ralph-enabled repo; inside the sandbox it is set to "devcontainer".
+# This knob is informational (the scripts do not read it) — do not rename it.
+HOST_PROFILE_VAR="BRAINSMASH_HOST_PROFILE"
+
+# ── Sandbox staging ──────────────────────────────────────────────────────────
+# Project dotfolder under $HOME that sync-sandbox.sh stages into .host-configs/
+# and postCreate.sh symlinks inside the container (e.g. .analytic_signal_sst).
+DOTFOLDER_BASENAME="${DOTFOLDER_BASENAME:-__DOTFOLDER_BASENAME__}"
+
+# Space-separated shell globs of sibling projects to bind-mount as auxiliary
+# editable installs (empty disables). Example:
+#   AUX_PROJECTS_GLOB="$HOME/PycharmProjects/brainsmash*/ $HOME/PycharmProjects/cortical-notebooks/"
+AUX_PROJECTS_GLOB="${AUX_PROJECTS_GLOB:-__AUX_PROJECTS_GLOB__}"
+
+# Editable-install extras applied as `pip install -e ".[${EDITABLE_INSTALL_EXTRAS}]"`.
+EDITABLE_INSTALL_EXTRAS="${EDITABLE_INSTALL_EXTRAS:-dev}"
+
+# ── Devcontainer resources (rendered into .devcontainer/devcontainer.json) ───
+DEVCONTAINER_MEM="${DEVCONTAINER_MEM:-__DEVCONTAINER_MEM__}"
+DEVCONTAINER_SHM="${DEVCONTAINER_SHM:-__DEVCONTAINER_SHM__}"
+
+unset _RALPH_CONF_DIR

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# hpc-toolkit pre-commit hook (minimal safety only).
+#
+# Runs: black --check, ruff check, gitleaks detect (if installed), and the
+# public-repository scanner hpc/check_pub_repo.py when project.conf sets PUB_SCAN=1.
+# Project-specific gates (entropy scanners, sensitive-path lint, count
+# auto-bump, U(1) equivariance, …) belong in the project's OWN
+# hooks/pre-commit, NOT here. This toolkit hook is the safe baseline a
+# brand-new project gets via `~/.claude/hpc-toolkit/install.sh`.
+#
+# Install: bash scripts/install_hooks.sh  (when present) or
+#          ln -sf ../../hooks/pre-commit .git/hooks/pre-commit
+# Bypass:  git commit --no-verify
+
+set -euo pipefail
+
+_PROJECT_CONF="$(git rev-parse --show-toplevel 2>/dev/null)/hpc/project.conf"
+if [ -f "$_PROJECT_CONF" ]; then
+    # shellcheck source=../hpc/project.conf
+    . "$_PROJECT_CONF"
+fi
+CONDA_ENV="${CONDA_ENV:-base}"
+
+# ── worktree-aware env + PYTHONPATH (no-op outside a secondary worktree) ──────
+# A /worktree-push secondary may carry its own cloned conda env named
+# "<CONDA_ENV>-<worktree-dir>" and its own src/ that the canonical env's
+# editable install doesn't yet see. Prefer that env when it exists and prepend
+# the worktree's src/ so its symbols resolve. Fires only when the worktree
+# basename differs from PROJECT_NAME; otherwise a strict no-op.
+_wt_root="$(git rev-parse --show-toplevel 2>/dev/null)"
+_wt_base="$(basename "${_wt_root:-$PWD}")"
+if [ -n "${PROJECT_NAME:-}" ] && [ "$_wt_base" != "$PROJECT_NAME" ]; then
+    if conda env list 2>/dev/null | awk '{print $1}' | grep -qx "${CONDA_ENV}-${_wt_base}"; then
+        CONDA_ENV="${CONDA_ENV}-${_wt_base}"
+    fi
+    [ -d "${_wt_root}/src" ] && export PYTHONPATH="${_wt_root}/src${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+echo "═══ pre-commit (toolkit, conda env: ${CONDA_ENV}) ═══"
+
+# Pattern A′: the primary clone stays on the default branch. Refuses a commit made
+# IN the primary while it is off default (incl. `git -C <primary> cherry-pick` from
+# another seat). Secondary worktrees are never refused. No-op when the guard is absent.
+_PB_GUARD="${_wt_root}/hpc/primary_branch_guard.sh"
+if [ -f "$_PB_GUARD" ]; then
+    bash "$_PB_GUARD" -C "$_wt_root" || exit 1
+    echo "  ok primary-branch"
+fi
+
+# Public-repository scanner (opt-in: PUB_SCAN=1 in hpc/project.conf). Scans the staged paths
+# and content for subject codes, scan dates, cohort codes, user home paths and other noreply
+# addresses on every seat, plus the site's SENSITIVE_PATTERNS* where a real site file exists;
+# prints "site patterns: N applied|unmeasured". Fails closed: a hit (1) or could-not-run (2).
+if [ "${PUB_SCAN:-0}" = 1 ]; then
+    _PUB_SCAN_PY="${_wt_root}/hpc/check_pub_repo.py"
+    _PUB_PY="${PUB_SCAN_PYTHON:-$(command -v python3 || command -v python || true)}"
+    if [ ! -f "$_PUB_SCAN_PY" ] || [ -z "$_PUB_PY" ]; then
+        echo "✗ PUB_SCAN=1 but hpc/check_pub_repo.py or python3 is missing" >&2
+        echo "  Install it: ~/.claude/hpc-toolkit/hpc-toolkit-sync.sh <project> --only check_pub_repo.py" >&2
+        exit 1
+    fi
+    if ! (cd "$_wt_root" && "$_PUB_PY" "$_PUB_SCAN_PY" --staged); then
+        echo "✗ public-repository scan FAILED — remove the hits above from the staged files" >&2
+        exit 1
+    fi
+    echo "  ok pub-scan"
+fi
+
+# Staged python files (Added/Copied/Modified/Renamed). black + ruff run
+# ONLY against these so the hook never blocks a commit on pre-existing
+# unformatted files elsewhere in the tree — only the lines the operator
+# is actually staging are gated. Empty result skips both linters.
+STAGED_PY="$(git diff --cached --name-only --diff-filter=ACMR -- '*.py' 2>/dev/null || true)"
+
+# black --check (formatting). Skip if black isn't installed or no staged .py.
+if [ -n "$STAGED_PY" ] && conda run -n "$CONDA_ENV" python -c "import black" 2>/dev/null; then
+    if ! echo "$STAGED_PY" | xargs conda run -n "$CONDA_ENV" black --check --quiet; then
+        echo "✗ black --check FAILED on staged files — run: conda run -n $CONDA_ENV black <files>" >&2
+        echo "  Or bypass with: git commit --no-verify" >&2
+        exit 1
+    fi
+    echo "  ok black (staged files only)"
+fi
+
+# ruff check (linting). Skip if ruff isn't installed or no staged .py.
+if [ -n "$STAGED_PY" ] \
+   && { conda run -n "$CONDA_ENV" python -c "import ruff" 2>/dev/null \
+        || command -v ruff >/dev/null 2>&1; }; then
+    if ! echo "$STAGED_PY" | xargs conda run -n "$CONDA_ENV" ruff check; then
+        echo "✗ ruff check FAILED on staged files — run: conda run -n $CONDA_ENV ruff check <files> --fix" >&2
+        echo "  Or bypass with: git commit --no-verify" >&2
+        exit 1
+    fi
+    echo "  ok ruff (staged files only)"
+fi
+
+# gitleaks (secret scan on the staged content). Skip if not installed.
+if command -v gitleaks >/dev/null 2>&1; then
+    if ! gitleaks protect --staged --no-banner --redact; then
+        echo "✗ gitleaks FAILED — secret patterns in staged content" >&2
+        echo "  Review findings above and unstage before committing." >&2
+        echo "  Or bypass with: git commit --no-verify" >&2
+        exit 1
+    fi
+    echo "  ok gitleaks"
+else
+    echo "  (gitleaks not installed locally — skipping; install via: brew install gitleaks)"
+fi
+
+# ── ralph-toolkit extension seam (no-op when absent) ──────────────────────────
+# A Ralph-enabled repo ships hooks/ralph_extras.sh, which layers the
+# sandbox-loop coordination phases on top of this baseline. When the file is
+# absent (every non-Ralph repo — interop, the GPL fork, plain projects) this
+# is a strict no-op and the hook behaves exactly as the toolkit baseline.
+# See ~/.claude/docs/ralph-toolkit-reference.md.
+_RALPH_EXTRAS="$(git rev-parse --show-toplevel 2>/dev/null)/hooks/ralph_extras.sh"
+if [ -f "$_RALPH_EXTRAS" ]; then
+    export RALPH_HOOK_PHASE=pre-commit
+    # shellcheck source=/dev/null
+    . "$_RALPH_EXTRAS"
+fi
+
+echo "✓ pre-commit passed"
+exit 0

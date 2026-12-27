@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# hooks/post-commit — host-side sync of main/ralph/* to the sandbox bare repo.
+#
+# Installed by scripts/install_hooks.sh as part of the Path A' topology.
+# See specs/ralph_wiggum/supervisor.md §8.2, §14.3.
+#
+# Behavior (per §14.3):
+#   1. Read current branch.
+#   2. If the host profile env var reads "devcontainer", exit 0 silently
+#      (this hook belongs on the host only; running it inside the sandbox
+#      would try to push objects from the container's clone to the bare it
+#      was just cloned from, which is meaningless).
+#   3. If current branch != main and does not match ralph/*, exit 0.
+#   4. If `sandbox` remote is not configured, exit 0 silently (fresh clone
+#      before setup_sandbox_bridge.sh was run).
+#   5. git push sandbox <branch> with retry/backoff; on permanent
+#      failure, warn on stderr, write a sentinel file under
+#      .supervisor/ that a future supervisor startup can detect, and
+#      exit 0.
+#
+# Retry/sentinel (MULTI_LOOP_PLAN B5 mitigation, landed 2026-05-16):
+#   The push is attempted up to POST_COMMIT_PUSH_ATTEMPTS times (default
+#   3) with backoff POST_COMMIT_PUSH_DELAYS (default "1 2"). Both env
+#   vars are honored to make the retry policy testable from outside the
+#   hook without editing it. When all attempts fail, a sentinel file
+#   is appended to:
+#     - .supervisor/post-commit-failure.txt              for main
+#     - .supervisor/<slug>/post-commit-failure.txt       for ralph/<slug>
+#   The sentinel format is one line per failure:
+#     "<ISO-8601 UTC> <short-sha> <branch> push-to-sandbox failed"
+#   so the next supervisor iteration (or supervisor-finalize.sh --status)
+#   can detect and surface drift between the host primary clone and the
+#   sandbox bare without requiring the operator to scrape stderr.
+#
+# Invariants:
+#   - MUST NOT block or alter the commit (post-commit hooks run after the
+#     commit is already written; exiting non-zero is not propagated to
+#     git-commit's exit code, but we still exit 0 for clarity).
+#   - MUST NOT push to remotes other than `sandbox`.
+#   - MUST NOT sync `hpc` or `origin` — those are operator-explicit.
+
+set -u
+
+# Skip inside the sandbox — this hook only makes sense on the host.
+if [ "${BRAINSMASH_HOST_PROFILE:-}" = "devcontainer" ]; then
+    exit 0
+fi
+
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+case "$branch" in
+    main|ralph/*) ;;
+    *) exit 0 ;;
+esac
+
+# Verify the `sandbox` remote is configured; a fresh clone before
+# setup_sandbox_bridge.sh has no such remote — skip silently.
+if ! git remote get-url sandbox >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Push to sandbox bare with retry/backoff. Capture stderr to a tmp file
+# so we can show the operator the ACTUAL failure reason (parity gate
+# trip, Tier 2 failure, bare unreachable, etc.) rather than just
+# "failed".
+#
+# Retry policy is overridable from the environment to keep the hook
+# testable: POST_COMMIT_PUSH_ATTEMPTS (default 3) and
+# POST_COMMIT_PUSH_DELAYS (default "1 2" — sleeps between attempts).
+_push_to_sandbox_with_retry() {
+    local branch_to_push="$1"
+    local _pc_stderr
+    _pc_stderr="$(mktemp -t post-commit-stderr.XXXXXX)"
+    local attempts="${POST_COMMIT_PUSH_ATTEMPTS:-3}"
+    local _pc_delays
+    read -r -a _pc_delays <<<"${POST_COMMIT_PUSH_DELAYS:-1 2}"
+    local push_ok=0
+    local attempt=0
+    while [ "$attempt" -lt "$attempts" ]; do
+        : >"$_pc_stderr"
+        if git push --quiet sandbox "$branch_to_push" 2>"$_pc_stderr"; then
+            push_ok=1
+            break
+        fi
+        attempt=$((attempt + 1))
+        if [ "$attempt" -lt "$attempts" ]; then
+            local delay="${_pc_delays[$((attempt - 1))]:-1}"
+            sleep "$delay"
+        fi
+    done
+
+    if [ "$push_ok" != 1 ]; then
+        local head_sha
+        head_sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        echo "" >&2
+        echo "[post-commit] WARNING: push of $branch_to_push ($head_sha) to sandbox FAILED after ${attempts} attempt(s)" >&2
+        echo "  the commit is retained locally; sandbox bare did NOT receive it." >&2
+        echo "  --- git push stderr (last attempt) ---" >&2
+        sed 's/^/    /' "$_pc_stderr" >&2 2>/dev/null
+        echo "  --- recovery ---" >&2
+        echo "    git push sandbox $branch_to_push     # retry once cause is addressed" >&2
+        echo "    (next container rebuild will see stale main if you skip)" >&2
+        echo "" >&2
+
+        # Write a sentinel that a future supervisor startup (or
+        # supervisor-finalize.sh --status) can read as evidence that the
+        # host primary clone has drifted from the sandbox bare. Keyed by
+        # branch: main → .supervisor/post-commit-failure.txt; ralph/<slug>
+        # → .supervisor/<slug>/post-commit-failure.txt. Append-mode so
+        # repeated failures accumulate evidence rather than overwriting.
+        local sentinel_dir
+        case "$branch_to_push" in
+            ralph/*)
+                local slug="${branch_to_push#ralph/}"
+                sentinel_dir=".supervisor/${slug}"
+                ;;
+            *)
+                sentinel_dir=".supervisor"
+                ;;
+        esac
+        local sentinel_path="${sentinel_dir}/post-commit-failure.txt"
+        if mkdir -p "$sentinel_dir" 2>/dev/null; then
+            local ts
+            ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+            printf '%s %s %s push-to-sandbox failed\n' \
+                "$ts" "$head_sha" "$branch_to_push" \
+                >>"$sentinel_path" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$_pc_stderr"
+}
+
+# ─── Dispatch: background (default) vs foreground (debug) ──────────────
+# Backgrounding the push lets `git commit` return immediately rather
+# than blocking on the pre-push gate that fires as part of the sandbox
+# push (Tier 2 full tests, ~87s). The commit invariant declared in the
+# header — "MUST NOT block or alter the commit" — is now structurally
+# satisfied for the common case.
+#
+# Failure surfacing in background mode relies on:
+#   1. The sentinel file at .supervisor/[<slug>/]post-commit-failure.txt
+#      (read by supervisor startup and `supervisor-finalize.sh --status`).
+#   2. The detached log at $RALPH_POST_COMMIT_LOG (default
+#      /tmp/post-commit-push.log) — append-mode, persists across commits.
+#      Operators watching pre-push gate failures should `tail -f` this log.
+#
+# Set RALPH_POST_COMMIT_BLOCKING=1 to revert to the legacy synchronous
+# behavior — useful when debugging a push failure inline (the warning
+# block + git push stderr appear on the calling terminal instead of in
+# the log file).
+#
+# Concurrency: rapid-fire commits can spawn overlapping background
+# pushes of the same branch. `git push` to a bare repo is atomic and
+# the receive-pack side serializes; the worst case is one of two
+# overlapping pushes fails as non-fast-forward and writes a sentinel,
+# and the next commit's push catches up. No explicit cross-process
+# lock is taken here (macOS lacks GNU flock by default; portability
+# beats marginal race avoidance).
+
+if [ "${RALPH_POST_COMMIT_BLOCKING:-0}" = "1" ]; then
+    _push_to_sandbox_with_retry "$branch"
+    exit 0
+fi
+
+log_path="${RALPH_POST_COMMIT_LOG:-/tmp/post-commit-push.log}"
+
+# Bounded log: when the log exceeds $RALPH_POST_COMMIT_LOG_MAX_BYTES
+# (default 1 MB), truncate to keep only the trailing half. The file is
+# append-only debug output; the most recent entries are the most
+# valuable. Race-tolerant (occasional overlap with an in-flight
+# background subshell may lose a few log lines, which is acceptable
+# for debug output).
+#
+# stat -f %z is BSD/macOS; stat -c %s is GNU/Linux — fall through.
+_truncate_log_if_oversized() {
+    local log="$1"
+    local max_bytes="${RALPH_POST_COMMIT_LOG_MAX_BYTES:-1048576}"  # 1 MB
+    [ -f "$log" ] || return 0
+    local size
+    size=$(stat -f %z "$log" 2>/dev/null || stat -c %s "$log" 2>/dev/null || echo 0)
+    [ "$size" -le "$max_bytes" ] && return 0
+    local tmp="${log}.trim.$$"
+    local keep_bytes=$((max_bytes / 2))
+    if tail -c "$keep_bytes" "$log" > "$tmp" 2>/dev/null; then
+        printf '\n--- [%s] log truncated to last %s bytes (was %s) ---\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+            "$keep_bytes" "$size" >> "$tmp"
+        mv "$tmp" "$log" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
+}
+_truncate_log_if_oversized "$log_path"
+
+# Detach: redirect all I/O, run in subshell, disown so git-commit returns.
+{
+    {
+        ts_start="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+        printf '\n--- [%s] post-commit push of %s ---\n' "$ts_start" "$branch"
+        _push_to_sandbox_with_retry "$branch"
+        ts_end="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+        printf '--- [%s] push complete ---\n' "$ts_end"
+    } </dev/null >>"$log_path" 2>&1
+} &
+disown
+
+exit 0

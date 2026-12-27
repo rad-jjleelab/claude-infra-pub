@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# claude-infra commit-msg hook — refuse Claude session identifiers in commit messages.
+#
+# Operator rulings, 2026-11-03 (verbatim): "Secrets such as Claude account information and
+# account-related keys must never leave this MacBook." / "1. Remove the 38 Claude-Session
+# trailers, which needs another filter-repo." — this hook keeps new ones from being written.
+# gitleaks and `git grep` never look at commit messages, so nothing else would catch them before
+# the pre-push gate. Installed as <common .git>/hooks/commit-msg by
+# bin/install_claude_infra_hooks.sh. Comment lines (#…) are ignored, as git strips them.
+set -u
+msg="${1:?usage: claude-infra-commit-msg <message-file>}"
+body="$(grep -v '^#' "$msg" 2>/dev/null || true)"
+refuse() {
+    echo "" >&2
+    echo "⛔ claude-infra commit-msg: $1" >&2
+    echo "   Session identifiers are Claude account data and must not enter history." >&2
+    echo "   Remove the line and commit again (the message is saved in $msg)." >&2
+    exit 1
+}
+if printf '%s\n' "$body" | grep -Eiq '^[[:space:]]*Claude-Session[[:space:]]*:'; then
+    refuse "the message carries a Claude-Session trailer."
+fi
+if printf '%s\n' "$body" | grep -Eiq 'claude\.ai/(code/)?(session|share|chat)'; then
+    refuse "the message contains a claude.ai session/share/chat URL."
+fi
+exit 0

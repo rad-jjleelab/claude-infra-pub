@@ -1,0 +1,8 @@
+{
+  "name": "fowler-refactoring",
+  "displayName": "Fowler Refactoring Discipline",
+  "description": "Two-phase refactoring: pin and classify behaviour as contract or fault, then repair without propagating misclassified pins.",
+  "author": { "name": "John J. Lee", "email": "16329959+jjleewustledu@users.noreply.github.com" },
+  "repository": "https://github.com/rad-jjleelab/claude-infra-pub",
+  "license": "MIT"
+}

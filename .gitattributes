@@ -1,0 +1,3 @@
+# Scripts, hooks and templates run under bash on macOS, Linux and Git for Windows: always LF.
+# Without this, a Windows clone with core.autocrlf=true checks every script out with CRLF.
+* text=auto eol=lf

@@ -1,0 +1,17 @@
+# claude-infra-gate.allow — REVIEWED waivers for the pre-push gate's mandate scan.
+#
+# Format: `<rule-id> <python-regex>`; a finding is waived when its full matched text fullmatches
+# the regex. The gate reads this file from the commit being pushed. Adding a line is an operator
+# decision: it asserts the matched text is NOT Claude account information, a personal address, a
+# key, or a subject identifier (mandate, 2026-11-03: "Secrets such as Claude account information
+# and account-related keys must never leave this MacBook.").
+#
+# Site-specific waivers (real hosts, labels) belong in the private overlay's copy of this file,
+# never in a public repository. Two kinds came up in claude-infra's history:
+#
+# (a) SSH login targets `<user>@<login node>`: cluster topology, not mailboxes. Since 2026-12-20
+#     these are not waived here; the conf's SSH_LOGIN_HOST_REGEX names the site's login hosts.
+#
+# (b) Subject labels in fixtures that were reviewed as synthetic. List each reviewed value
+#     exactly, as a regex anchored at both ends, for example:
+# subject-label ^<six-digit value>$

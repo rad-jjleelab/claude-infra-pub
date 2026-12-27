@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# hooks/post-checkout — per-run HEAD-movement audit for supervisor.sh (§6.7).
+#
+# Git invokes this hook after every checkout or branch switch with three
+# positional args: prev-HEAD, new-HEAD, flag (1=branch, 0=file checkout).
+# The hook appends a single line to .supervisor/<slug>/checkout-audit.log
+# ONLY when supervisor.sh has enabled the audit for that slug by writing
+# .supervisor/<slug>/post-checkout-enabled.
+#
+# Enabled only during a supervisor run: the sentinel is touched at §5.1
+# step 11 and removed at §5.5. When no sentinel is present (normal operator
+# checkouts outside a supervisor run), the hook is a no-op.
+#
+# See: specs/ralph_wiggum/supervisor.md §5.1 step 11, §6.7.
+
+set -u
+
+# Path A' defends against GIT_* leakage; the audit hook runs on the host
+# too and we want it inert there. Skip unless the run is under a supervisor
+# sentinel within the container's workspace.
+if [ "${BRAINSMASH_HOST_PROFILE:-}" != "devcontainer" ]; then
+    exit 0
+fi
+
+PREV_HEAD="${1:-}"
+NEW_HEAD="${2:-}"
+FLAG="${3:-}"
+
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null || echo)"
+[ -n "$repo_root" ] || exit 0
+
+# Identify the current branch's slug (ralph/<slug> → <slug>); fall back to
+# "HEAD" when detached — a detached HEAD during a supervisor run is itself
+# a forensic event worth recording.
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
+case "$branch" in
+    ralph/*) slug="${branch#ralph/}" ;;
+    *)       slug="$branch" ;;
+esac
+
+sentinel="$repo_root/.supervisor/$slug/post-checkout-enabled"
+log="$repo_root/.supervisor/$slug/checkout-audit.log"
+
+# No active supervisor for this slug → no audit.
+[ -f "$sentinel" ] || exit 0
+
+# Skip no-op checkouts: when prev == new, the HEAD ref did not move and
+# the iteration's state is unchanged. These entries are emitted by file-
+# mode operations (`git checkout HEAD -- file`, `git checkout
+# <current-branch>`) and by `git restore --staged`, which is implemented
+# atop git's checkout builtin and fires post-checkout despite being
+# index-only. Real forensic events (branch switches, detached-HEAD
+# checkouts) always have prev != new and remain logged. See hooks.md §4.
+if [ "$PREV_HEAD" = "$NEW_HEAD" ]; then
+    exit 0
+fi
+
+ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+selector="$(git reflog -n 1 --format='%gd %gs' 2>/dev/null || echo '-')"
+# /proc is Linux-only; fallback to ps if unavailable (container is Linux, so
+# /proc is normally present).
+cmdline="$(tr '\0' ' ' </proc/$PPID/cmdline 2>/dev/null || ps -p "$PPID" -o command= 2>/dev/null || echo '?')"
+printf '%s prev=%s new=%s flag=%s pid=%s ppid=%s reflog="%s" cmd="%s"\n' \
+    "$ts" "$PREV_HEAD" "$NEW_HEAD" "$FLAG" "$$" "$PPID" "$selector" "$cmdline" \
+    >> "$log" 2>/dev/null || true
+
+exit 0

@@ -1,0 +1,38 @@
+---
+id: SPEC-__PROJECT_ID__-WORKFLOW
+title: __PROJECT_NAME__ development workflow (Pattern A′)
+status: adopted at creation (__DATE__)
+updated: __DATE__
+---
+
+# __PROJECT_NAME__ development workflow — Pattern A′ instance
+
+The normative contract is the cross-project `~/.claude/docs/SPEC_development_workflow.md`
+(two-plane model: GitHub is the control and audit plane; CHPC/RIS SLURM is the compute plane).
+This file instantiates it for __PROJECT_NAME__. The reference instantiation is
+`~/PycharmProjects/analytic_signal_sst/specs/infrastructure/SPEC_development_workflow.md`.
+Created by `/project-init` (claude-infra `specs/SPEC_pattern_a_onboarding.md`).
+
+## Conformance profile (§13)
+
+```yaml
+conformance:
+  spec: SPEC_development_workflow
+  pattern: A-prime
+  control_plane: github            # __GH_REPO__ (GH_REPO in hpc/project.conf)
+  required_status: [hpc-ci]        # non-strict: up-to-date-before-merge OFF (§6.2)
+  hpc_remotes: [chpc, ris]
+  ralph_extraction: false
+  hooks_path: relative             # core.hooksPath=hooks: each worktree runs its own branch's hooks
+  deviations: []
+```
+
+## Adoption checklist
+
+| Step | Status |
+|---|---|
+| Repository on `main` with the toolkit, PR template, `refs/` ignored, known-issues scaffold | ✅ `/project-init` |
+| Private GitHub repository; squash-merge only; branches deleted on merge; Actions disabled | ⬜ `/project-init --github` |
+| CHPC and RIS bare remotes (`bash hpc/setup_remotes.sh`) | ⬜ `/project-init --hpc` |
+| GitHub PAT on both clusters (`pbpaste \| HPC_TARGET=<chpc\|ris> bash hpc/install_gh_pat.sh`, operator) | ⬜ |
+| First green `hpc-ci`, then branch protection on `main` requiring `hpc-ci`, **non-strict** | ⬜ |

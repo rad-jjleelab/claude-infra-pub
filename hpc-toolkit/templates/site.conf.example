@@ -1,0 +1,67 @@
+# site.conf.example: the site values hpc-toolkit reads, filled in with EXAMPLE values.
+#
+# Copy this file to ~/.config/claude-infra/site.conf (or point CLAUDE_INFRA_SITE_CONF at your
+# copy) and replace every value. hpc/config.sh sources the file with no fallbacks: an unset
+# value that a command needs stops it with an error naming the variable.
+#
+# The file must exist on every host that sources hpc/config.sh:
+#   - the workstation that runs submit.sh, fetch.sh and status.sh;
+#   - each cluster, because sbatch jobs source config.sh too.
+# Keep the real file in a PRIVATE place, such as a private overlay repository that each host
+# pulls from. It names your account, hosts and storage layout. Never commit it to a public
+# project.
+#
+# Format: a sourced bash fragment of KEY="value" lines. Use KEY="${KEY:-value}" where a
+# per-shell environment variable should be able to override the value.
+
+# The cluster account name, used as <user>@<login host>.
+HPC_USER="alice"
+
+# ── Cluster "chpc" ────────────────────────────────────────────────────────────────────────────
+# Login nodes, preferred first. Name individual nodes, not a round-robin alias: an alias can
+# send you to a node whose shared /scratch is not mounted.
+CHPC_LOGIN_CANDIDATES="${CHPC_LOGIN_CANDIDATES:-login1.hpc.example.org login2.hpc.example.org}"
+# A directory that exists only on this cluster (on-cluster auto-detection).
+CHPC_FS_SIGNATURE="/scratch/alice"
+# Space-separated hostname globs that identify this cluster.
+CHPC_FQDN_GLOBS="*.hpc.example.org"
+CHPC_SCRATCH="/scratch/alice"
+CHPC_SLURM_ACCOUNT="example_lab"
+CHPC_PARTITION_CPU="cpu"
+CHPC_PARTITION_GPU="gpu"
+CHPC_PARTITION_SHORT="short"
+# An absolute conda prefix on the cluster, not ${HOME}-relative.
+CHPC_CONDA_PREFIX="/home/alice/miniconda3"
+# Optional data roots used by some projects (leave unset if unused).
+# CHPC_CEPH_DATA_ROOT="/shared/example_lab/alice/data"
+# CHPC_PRECOMPUTE_STAGING_DIR="/scratch/alice/staging"
+
+# ── Cluster "ris" ─────────────────────────────────────────────────────────────────────────────
+# An ssh host or ~/.ssh/config alias.
+RIS_LOGIN_HOST="login.cluster2.example.org"
+RIS_FS_SIGNATURE="/storage/alice"
+RIS_FQDN_GLOBS="*.cluster2.example.org"
+RIS_SCRATCH="/storage/alice/Active"
+RIS_SLURM_ACCOUNT="example_lab"
+RIS_PARTITION_CPU="general-cpu"
+RIS_PARTITION_GPU="general-gpu"
+RIS_PARTITION_SHORT="general-short"
+RIS_CONDA_PREFIX="/storage/alice/Active/miniforge3"
+# RIS_CEPH_DATA_ROOT="/storage/alice/Active/data"
+# RIS_PRECOMPUTE_STAGING_DIR="/storage/alice/Active/data/staging"
+RIS_CONTAINER_IMAGE=""
+RIS_CONTAINER_MOUNTS="/storage/alice/Active:/storage/alice/Active"
+
+# ── Globus (optional; used by globus_sync.sh) ─────────────────────────────────────────────────
+# GLOBUS_ENDPOINT_CHPC="${GLOBUS_ENDPOINT_CHPC:-00000000-0000-4000-8000-000000000001}"
+# GLOBUS_ENDPOINT_RIS="${GLOBUS_ENDPOINT_RIS:-00000000-0000-4000-8000-000000000002}"
+# GLOBUS_ENDPOINT_MACBOOK="${GLOBUS_ENDPOINT_MACBOOK:-00000000-0000-4000-8000-000000000003}"
+# GLOBUS_PATH_CHPC="/shared/example_lab/alice"
+# GLOBUS_PATH_RIS="/storage/alice/Active"
+# GLOBUS_PATH_MACBOOK="/~"
+
+# ── check_sensitive_paths.py ─────────────────────────────────────────────────────────────────
+# Literal substrings that must not appear in tracked files (space-separated), for example your
+# home and cluster roots and SLURM accounts. The scanner always adds this machine's own home
+# directory.
+SENSITIVE_PATTERNS="/scratch/alice /storage/alice /home/alice example_lab"

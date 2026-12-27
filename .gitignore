@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.ruff_cache/
+
+# marker LLM API keys — never commit (populate locally from llm_services.env.example).
+# The slot stays inside the repo tree (six marker scripts read it; marker is deprecated), so three
+# layers keep it here: this rule, the pre-push gate's `*.env` path denylist, and sync-sandbox.sh's
+# `*.env` exclude. Keep it mode 600. See docs/claude-infra-remote.md.
+skills/marker/config/llm_services.env
+
+# Claude Code first-party synced-skills cache — machine-generated, re-syncable; directory names
+# are account-bucket ids
+skills/synced/
+
+# Claude Code's skill trash (written through the ~/.claude/skills symlink): deleted, possibly
+# account-synced personal skills — never history (security memo 2026-11-03 §2 row 5)
+skills/.trash/
+
+# Per-machine Claude Code settings for this repo (session-scoped permission grants); ignored here
+# and not only via ~/.gitignore_global, so a fresh clone cannot commit it
+.claude/settings.local.json
+
+# machine-local symlink into another project's tree (idif2026); not shareable substrate
+bin/spec-implement-loop.sh

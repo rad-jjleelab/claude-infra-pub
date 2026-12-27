@@ -1,0 +1,15 @@
+{
+  "name": "claude-infra",
+  "owner": { "name": "John J. Lee", "email": "16329959+jjleewustledu@users.noreply.github.com" },
+  "description": "Marketplace for the Claude Code plugins tracked in claude-infra",
+  "repository": "https://github.com/rad-jjleelab/claude-infra-pub",
+  "plugins": [
+    {
+      "name": "fowler-refactoring",
+      "source": "./claude-plugins/fowler-refactoring",
+      "description": "Fowler-discipline two-phase refactoring: pin, classify, repair.",
+      "category": "Engineering",
+      "tags": ["refactoring", "fowler", "characterization-tests", "pytest", "tdd"]
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://claude.ai/marker/manifest.schema.json",
+  "title": "Marker per-PDF manifest entry",
+  "description": "One record per source PDF. The project's refs/.marker/manifest.json is a JSON object with an optional __project__ block (figure policy + defaults) and an entries array.",
+
+  "type": "object",
+  "properties": {
+    "__project__": {
+      "type": "object",
+      "description": "Project-wide defaults. Set once by /pdf-organize or /pdf-convert.",
+      "properties": {
+        "figure_policy": { "type": "string", "enum": ["extract", "describe", "skip"] },
+        "default_runner": { "type": "string", "enum": ["local", "chpc", "ris"] },
+        "created_iso": { "type": "string", "format": "date-time" }
+      }
+    },
+    "entries": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "required": ["entries"],
+
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": ["pdf_sha256", "pdf_path", "status", "created_iso"],
+      "properties": {
+        "pdf_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 of the source PDF bytes. Stable key across renames."
+        },
+        "pdf_path": { "type": "string", "description": "project-relative path to refs/pdf/<stem>.pdf" },
+        "md_path":  { "type": ["string", "null"], "description": "project-relative path to refs/md/<stem>.md (null until converted)" },
+
+        "config_hash":   { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+        "marker_version": { "type": ["string", "null"] },
+        "surya_version":  { "type": ["string", "null"] },
+        "llm_service":    { "type": ["string", "null"] },
+        "llm_model":      { "type": ["string", "null"] },
+
+        "status": {
+          "type": "string",
+          "enum": ["pending", "submitted_local", "submitted_chpc", "submitted_ris", "converted", "needs_review", "verified", "rejected", "partially_verified"]
+        },
+        "runner": { "type": ["string", "null"], "enum": ["local", "chpc", "ris", null] },
+
+        "f_risk": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "flagged_spans": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "required": ["line", "kind", "rule", "excerpt"],
+            "properties": {
+              "line":    { "type": "integer", "minimum": 1 },
+              "kind":    { "type": "string", "enum": ["inline", "display", "stray"] },
+              "rule":    { "type": "string" },
+              "excerpt": { "type": "string" }
+            }
+          }
+        },
+
+        "verification": {
+          "type": ["object", "null"],
+          "properties": {
+            "sampled":      { "type": "integer", "minimum": 0 },
+            "matched":      { "type": "integer", "minimum": 0 },
+            "mismatched":   { "type": "integer", "minimum": 0 },
+            "inconclusive": { "type": "integer", "minimum": 0 },
+            "reviewer":     { "type": "string" },
+            "timestamp":    { "type": "string", "format": "date-time" }
+          }
+        },
+
+        "figure_policy": { "type": "string", "enum": ["extract", "describe", "skip"] },
+
+        "created_iso":       { "type": "string", "format": "date-time" },
+        "last_updated_iso":  { "type": ["string", "null"], "format": "date-time" },
+        "runtime_seconds":   { "type": ["number", "null"], "minimum": 0 },
+
+        "job_id": { "type": ["string", "null"], "description": "Cluster job id when runner is chpc/ris." }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+# gitleaks baseline — reviewed false positives.
+#
+# Each line is a fingerprint (commit:file:rule:startline). Adding one asserts the
+# finding was READ and is not a credential. Do not add a fingerprint to silence a
+# scanner you have not looked at.
+#
+# Why this file exists: bin/backup-claude-infra.sh runs gitleaks before pushing
+# off-machine, and a gate that fails on every run is a gate you learn to skip. All
+# four entries below are `generic-api-key` firing on pipe-delimited KEY=value
+# schemas in slash-command DOCUMENTATION — `PID|comm|state|etime|cwd`,
+# `basename|branch|on_disk|dirty_count|unmerged_count|upstream`, `REFUSE=no_match`
+# — vendored from ~/.claude/commands on 2026-06-09 (54f4a0ea). Verified by reading
+# the lines 2026-08-17; the repo carries account names and paths, no credentials.
+#
+# The one genuinely key-bearing path is untracked via .gitignore
+# (skills/marker/config/llm_services.env) and must stay that way.
+
+54f4a0ea8e01ee608b7ac3f932e684ecd3de01f9:commands/worktree-close.md:generic-api-key:41
+54f4a0ea8e01ee608b7ac3f932e684ecd3de01f9:commands/worktree-pop.md:generic-api-key:113
+54f4a0ea8e01ee608b7ac3f932e684ecd3de01f9:commands/worktree-pop.md:generic-api-key:128
+54f4a0ea8e01ee608b7ac3f932e684ecd3de01f9:commands/worktree-pop.md:generic-api-key:138

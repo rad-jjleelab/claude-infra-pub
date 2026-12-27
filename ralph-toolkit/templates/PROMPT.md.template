@@ -1,0 +1,99 @@
+Study specs/README.md to learn about requirements and specifications.
+
+Let IMPLEMENTATION_PLAN="{{SPEC}}". Study file IMPLEMENTATION_PLAN and choose the single most important item to implement. If IMPLEMENTATION_PLAN is a folder containing markdown files, read all the markdown files in the folder and consider them as one entity for the following tasks. While studying specs/README.md and IMPLEMENTATION_PLAN, use up to 8 read-only subagents in parallel.
+
+Next, for the chosen single item to implement, use TDD to test and build code, but using only a single subagent. Use either unit tests or property-based testing, as appropriate. Never use more than one subagent to build and test code.
+
+## Abort conditions — stop and exit 0 without committing
+
+Before doing anything else, sanity-check the environment you were started in. If ANY of the following holds, write a single-line diagnostic to stderr and exit without modifying any file or ref:
+
+- Top-level files that main has are missing here: `CLAUDE.md`, `README.md`, `pyproject.toml`, `conftest.py`, `src/__PACKAGE_NAME__/__init__.py`, `hooks/pre-commit`, `tests/`, `specs/`.
+- `git ls-tree -r --name-only HEAD | wc -l` reports fewer than 100 files.
+- `git status` fails with "must be run in a work tree" or similar (the repo is in an unexpected state).
+- The current branch is anything other than `ralph/<slug>` (including `main`).
+- `git config --get remote.origin.url` does not resolve to `/sandbox-remote` — under the Path A′ sandbox-clone topology this is the ONLY legitimate remote; anything else indicates a misconfigured container.
+- Any `GIT_*` environment variable is present (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_WORK_TREE`, `GIT_PREFIX`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, or any other `GIT_*`). Such variables leaking from the supervisor's parent environment are the 2026-04-15 incident signature.
+
+Under any abort condition: the correct remediation is *the operator's*, not yours. Do NOT attempt to recover; exit and let the operator investigate (the Forbidden Operations section below enumerates the specific "fix" attempts that are out of scope).
+
+## Forbidden operations
+
+You MUST NOT run any of these commands or their equivalents, regardless of how natural a "fix" they seem:
+
+- `git init`, `git init --bare`
+- `git merge`, `git merge main`, `git pull`, `git rebase`, `git rebase main`
+- `git config core.bare …`, `git config --unset core.bare`, or any write to `.git/config`
+- `git worktree add|remove|prune|lock|unlock`
+- `git remote add`, `git remote set-url`, `git remote remove`, or any other mutation of the remote set (the sandbox's only remote is `origin → /sandbox-remote`, configured at container-create time).
+- `git add -A`, `git add .`, `git add :/` — always stage by name.
+- `git commit -m "init"` or any commit that would reintroduce/delete large portions of the tree.
+- `git reset --hard`, `git checkout -- .`, `git clean -fd`.
+- `git checkout` of any form during an iteration — branch (`git checkout main`), path-from-ref (`git checkout <ref> -- <file>`), or commit (`git checkout <sha>`). The supervisor's L7 post-checkout audit logs every HEAD-touching operation; B1 verification at iteration end quarantines the iteration if the audit grew at all (threshold = 0). Use `git show <ref>:<path>` for cross-revision inspection (read-only, does NOT move HEAD), or `git log <ref> -- <path>` to view the history.
+- `/commit --yes` (omit the `--yes`; keep the confirmation gate).
+- `git push` to any target other than the configured `origin` (which MUST resolve to `/sandbox-remote`). The supervisor performs its own iteration-end push to `origin`; you should not push explicitly.
+- Any command that sets `GIT_*` environment variables in a child process (`GIT_DIR=... git ...`, shell `export GIT_WORK_TREE=...`, etc.).
+
+If a test reports "X is not tracked" or "file Y is missing," that is a signal the environment is corrupt — trigger the abort condition above. Do NOT "fix" by adding the file.
+
+## Scope discipline
+
+- Only build and test code involving localhost. Do not attempt to access HPC, remote hosts, or the network. The container has no credentials for `origin` (GitHub) or `hpc` in any case.
+- Dispatch at most one write-capable subagent at a time (the subagent counts in §intro — up to 8 read-only, exactly 1 for build/test — apply here too).
+- Add additional logging when implementation problems are recalcitrant, especially if problem details fill substantial context.
+- Whenever a context compaction is imminent or completed, describe the state of the codebase in IMPLEMENTATION_PLAN as a bullet point, run `git tag compaction-$(date +%s)`, and finish your response.
+- If bugs cannot be definitively resolved, document them in IMPLEMENTATION_PLAN as new bullet points yet to be resolved and finish your response.
+- Update project skills when new information — useful and reusable for correct implementation of this project — emerges.
+
+## Long-running shell commands
+
+When a single shell command may exceed the BashTool wall-clock budget (targeted pytest runs > 60 s, `pip install`, large `git` fetches), use the sanctioned wait-by-sentinel recipe and **never** poll with `| tail -N`:
+
+    pytest <args> --junit-xml=/tmp/result.xml > /tmp/result.log 2>&1 &
+    PYTEST_PID=$!
+    until [ -s /tmp/result.xml ] || ! kill -0 "$PYTEST_PID" 2>/dev/null; do
+        sleep 10
+    done
+    wait "$PYTEST_PID"; RC=$?
+    tail -200 /tmp/result.log
+    echo "exit=$RC"
+
+Forbidden:
+
+- `pytest ... | tail -N`. When the outer BashTool times out, the upstream pytest survives, accumulates at 99 % CPU across retries, and the truncated tail never carries the `passed|failed|error` line your completion heuristic needs.
+- Any `while pgrep -f <literal-arg-of-this-shell>` polling loop — it self-matches per `specs/ralph_wiggum/iteration-hangs.md §3.1, §3.3`.
+- `pytest tests/` (full suite). The local gate is pre-commit's differential coverage; CI Stage 3 owns the full sweep (§Completion).
+
+Use exactly one outstanding background pytest at a time. If you must start a second, `wait`/`kill` the first explicitly.
+
+## Completion
+
+After targeted-test green bar, proceed to `/commit --no-push`. Do not run the full `pytest tests/` — pre-commit's differential coverage is the local gate; CI Stage 3 is the full-suite gate. If you need any pytest-tail diagnostic, use the §Long-running shell commands recipe; `pytest ... | tail -N` is forbidden.
+
+If all tests pass, update IMPLEMENTATION_PLAN. Use markers strictly per the following convention:
+
+- **✅ (green-boxed check, U+2705)** — use ONLY when the item is fully complete and verified. For a spec file as a whole, this means the frontmatter `completion:` field reads `complete`. For an individual acceptance criterion (A1, A2, …), this means the criterion has a passing test that pins its content.
+- **🚧 (construction sign, U+1F6A7)** — use for work-in-progress: the iteration has advanced the item but it is not yet at `completion: complete`. Individual acceptance criteria that are referenced or partially exercised but not yet pinned by a passing test MUST carry 🚧 (not ✅). README filename markers are governed by the dedicated paragraph below.
+- **DO NOT** use the plain ✓ (U+2713) character; it is harder to spot at a glance in rendered markdown.
+
+Bundle README filename markers MUST match the corresponding spec's frontmatter exactly: ✅ next to a filename ONLY if that spec is `completion: complete`; 🚧 if `partial`; no marker if the spec has not yet been touched. The frontmatter is the source of truth; README filename markers are derived. If you discover an existing ✅ on a filename whose spec is still `partial`, downgrade it to 🚧 in the same iteration's commit; do not leave the inconsistency.
+
+**Single-commit-per-iteration is mandatory.** The supervisor's R2 structural guard quarantines any iteration that produces more than one commit. All work for the iteration — implementation, tests, spec frontmatter updates, and the regenerated `specs/README.md` lookup table — MUST land in exactly one commit. The required ordering is:
+
+1. Run `/update-specs-lookup` to regenerate `specs/README.md` so it reflects the new ✅ marker on the chosen spec.
+2. Stage all the files you changed by name (never `-A`), explicitly **including the regenerated `specs/README.md`** alongside the implementation, tests, and spec frontmatter edits.
+3. Commit using `/commit --no-push` (no `--yes`).
+
+If the pre-commit hook fails, fix the issue and create a new commit (the prior commit was rejected; this still counts as one commit toward R2). If pre-commit hooks identify unresolved problems beyond the iteration's scope, add them to IMPLEMENTATION_PLAN as new bullet points yet to be resolved — do NOT attempt to bypass the hook, and do NOT make a separate commit to document them.
+
+## Drain marker
+
+After `/update-specs-lookup` completes, evaluate whether any remaining work exists in IMPLEMENTATION_PLAN or any spec reachable through its `related_specs.depends_on` chain. **Walk `depends_on` ONLY — do NOT follow `related_specs.informs`** (postmortem: `specs/ralph_wiggum/completion-drain.md §5.2`). Define "no remaining work" as the conjunction: (a) IMPLEMENTATION_PLAN's YAML frontmatter `completion` field is `complete`; (b) every acceptance criterion in IMPLEMENTATION_PLAN's §8 (or equivalent section) is marked ✅; (c) the same two conditions hold recursively for every transitively-reachable spec via `depends_on`; (d) this iteration did NOT add new "unresolved" bullet points to IMPLEMENTATION_PLAN. If and only if all four conditions hold, create the drain marker by running `mkdir -p .supervisor/{{SLUG}} && touch .supervisor/{{SLUG}}/drain-on-complete` — the supervisor will observe the marker and drain cleanly after a two-iteration confirmation. Do NOT stage or commit the marker; it is supervisor-local ephemeral state.
+
+The marker lives under `.supervisor/{{SLUG}}/` (per-slug isolation) so that completion of one spec's loop cannot bleed a stale drain vote into a subsequent loop on a different spec. The legacy slug-agnostic path `.supervisor/drain-on-complete` is no longer the canonical location; sweep it as part of the cleanup below.
+
+**Marker cleanup is state-based, NOT intent-based.** At iteration START you MAY note whether the marker exists for situational awareness, but you **MUST NOT** delete it merely because you "intend to do genuine work" — that intent might not materialize, and a premature delete resets the supervisor's drain quorum on a false signal (postmortem: `completion-drain.md §5.2`). Gate the delete on observable post-iteration git state, AFTER `/commit --no-push` has succeeded:
+
+- **HEAD moved this iteration AND the four conditions above are now FALSE** → you did genuine work that invalidates any prior drain vote. Run `rm -f .supervisor/{{SLUG}}/drain-on-complete .supervisor/drain-on-complete`.
+- **HEAD moved this iteration AND the four conditions still hold** → create the marker per the rule above (touching an existing marker is a no-op).
+- **HEAD did NOT move** (no commit landed; iteration was a true no-op) → leave the marker untouched. The supervisor's quorum-of-2 will fire on the next pre-iteration check.

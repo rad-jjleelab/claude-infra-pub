@@ -1,0 +1,114 @@
+// .devcontainer/devcontainer.json — Path A′ sandbox-clone topology.
+//
+// See specs/ralph_wiggum/{supervisor,sandbox}.md for the architecture
+// contract and specs/ralph_wiggum/UPGRADE_PLAN.md §P2 for landing
+// history. Path B (workspaceMount=bind) was the prior topology; Path
+// A′ is the current and only supported one.
+//
+// One-time setup before first build:
+//   bash scripts/setup_sandbox_bridge.sh   # creates ../<repo>-sandbox.git
+//
+// Then: VS Code → Dev Containers: Rebuild Container.  postCreateCommand
+// runs `bash /host-configs/postCreate.sh`, which clones from
+// /sandbox-remote into the named workspace volume on first create.
+//
+// Topology:
+//   - workspaceMount: named volume `__REPO_BASENAME__-workspace-<slug>`
+//     (container's /workspace is its own clone — NOT a window into the
+//     host's primary clone; coordination via /sandbox-remote only)
+//   - mounts: /sandbox-remote (bind to ../__REPO_BASENAME__-sandbox.git)
+//   - mounts: /host-configs   (bind to .host-configs, read-only)
+//   - postCreateCommand: bash /host-configs/postCreate.sh
+//
+// Per-slug isolation (MULTI_LOOP_PLAN.md B2, landed 2026-05-16):
+//   Both the container `name` and the workspace volume `source` are
+//   suffixed with `${localEnv:RALPH_SLUG:main}`. The host operator sets
+//   RALPH_SLUG before opening VS Code to pick which loop's container
+//   to attach to; an unset RALPH_SLUG resolves to `main` (the default
+//   loop). VS Code's devcontainer machinery hashes both the name and
+//   the workspace folder, so distinct `name` values yield distinct
+//   containers, and the per-slug volume keeps each container's
+//   /workspace isolated from the others.
+//
+//   Migration from pre-B2 setups: the legacy volume
+//   `__REPO_BASENAME__-workspace` becomes orphaned on the next
+//   rebuild — the new default volume is `__REPO_BASENAME__-workspace-main`
+//   and postCreate.sh re-clones into it from /sandbox-remote. Cost
+//   is one fresh clone; no state is lost because the canonical state
+//   lives on the sandbox bare and in refs the supervisor publishes
+//   back to it. The orphaned volume can be reclaimed with:
+//     docker volume rm __REPO_BASENAME__-workspace
+
+{
+  "name": "Claude Code Sandbox (Path A′) [${localEnv:RALPH_SLUG:main}]",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "args": {
+      "TZ": "${localEnv:TZ:America/Chicago}",
+      "GIT_DELTA_VERSION": "0.18.2",
+      "ZSH_IN_DOCKER_VERSION": "1.2.0"
+    }
+  },
+  "runArgs": [
+    "--cap-add=NET_ADMIN",
+    "--cap-add=NET_RAW",
+    "--shm-size=__DEVCONTAINER_SHM__",
+    "--memory=__DEVCONTAINER_MEM__",
+    "--memory-swap=__DEVCONTAINER_MEM__"
+  ],
+  "initializeCommand": "./sync-sandbox.sh",
+  "postCreateCommand": "bash /host-configs/postCreate.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code",
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode",
+        "eamodio.gitlens",
+        "ms-python.python"
+      ],
+      "settings": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "esbenp.prettier-vscode",
+        "editor.codeActionsOnSave": {
+          "source.fixAll.eslint": "explicit"
+        },
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "terminal.integrated.profiles.linux": {
+          "bash": {
+            "path": "bash",
+            "icon": "terminal-bash"
+          },
+          "zsh": {
+            "path": "zsh"
+          }
+        }
+      }
+    }
+  },
+  "remoteUser": "node",
+  "mounts": [
+    "source=claude-code-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
+    "source=claude-code-config-${devcontainerId},target=/home/node/.claude,type=volume",
+    "source=${localWorkspaceFolder}/../__REPO_BASENAME__-sandbox.git,target=/sandbox-remote,type=bind,consistency=delegated",
+    "source=${localWorkspaceFolder}/.host-configs,target=/host-configs,type=bind,readonly,consistency=cached"__AUX_MOUNTS__
+  ],
+  "containerEnv": {
+    "TZ": "${localEnv:TZ:America/Chicago}",
+    "SSH_AUTH_SOCK": "",
+    "GIT_SSH_COMMAND": "/bin/false",
+    "NODE_OPTIONS": "--max-old-space-size=4096",
+    "CLAUDE_CONFIG_DIR": "/home/node/.claude",
+    "POWERLEVEL9K_DISABLE_GITSTATUS": "true",
+    "BRAINSMASH_HOST_PROFILE": "devcontainer",
+    // RALPH_SLUG mirrors the per-slug suffix on the container name and
+    // workspace volume; supervisor.sh still derives its working slug
+    // from `--spec <path>` (RALPH_SLUG is read-only context for any
+    // tooling that wants to know which loop's container it is in).
+    "RALPH_SLUG": "${localEnv:RALPH_SLUG:main}"
+  },
+  "workspaceMount": "source=__REPO_BASENAME__-workspace-${localEnv:RALPH_SLUG:main},target=/workspace,type=volume",
+  "workspaceFolder": "/workspace",
+  "postStartCommand": "sudo /usr/local/bin/init-firewall.sh",
+  "waitFor": "postStartCommand"
+}

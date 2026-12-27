@@ -1,0 +1,22 @@
+# __PROJECT_NAME__ — project notes for Claude Code
+
+Global standards live in `~/.claude/CLAUDE.md`. This project was created by `/project-init`
+(claude-infra `specs/SPEC_pattern_a_onboarding.md`) and follows Pattern A′ from its first commit.
+
+## Known-issues surfacing
+
+At session start, read `docs/known_issues.md` (generated) and report: *"You have N active + M
+demoted known issues; triage now or defer?"* Edit only `docs/known_issues_detail.md`, then run
+`python3 scripts/build_known_issues_index.py` (`--check` fails when the index is stale).
+
+## Development workflow (Pattern A′)
+
+`specs/infrastructure/SPEC_development_workflow.md` instantiates the cross-project contract.
+- The primary clone stays on `main`. All work happens in a seat made with `/worktree-push`
+  (branches `feature|fix|experiment|chore/<slug>`), one draft PR per branch, squash-merge to
+  `main`, `hpc-ci` from `bash hpc/ci_pr.sh <branch>`.
+- A seat writes only in its own worktree. Never `git -C <other worktree> …`, never edit another
+  seat's files, never change remotes or shared git config from a seat; ask the owning session
+  (SendMessage) or the operator.
+- Commit in seats with `/worktree-commit`; the primary pushes, lands and fans out.
+- `refs/` (papers and their extractions) is local-only and never committed.

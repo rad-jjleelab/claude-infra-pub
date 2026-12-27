@@ -1,0 +1,28 @@
+# Known issues — detail (SOURCE OF TRUTH)
+
+<!-- GENERATION CONTRACT — READ BEFORE EDITING
+  This file (known_issues_detail.md) is the SOURCE OF TRUTH. The session-start
+  index docs/known_issues.md is GENERATED from it:
+      python3 scripts/build_known_issues_index.py            # regenerate
+      python3 scripts/build_known_issues_index.py --check    # fail if stale
+  Per-issue header format:
+      ### [KI-<n>] <SEVERITY> · <active|demoted> — <title>
+    active  -> full body copied into known_issues.md (loaded at session start)
+    demoted -> only a one-line pointer in known_issues.md; body stays HERE
+  Default: HIGH = active, else demoted. Flip the one word to promote/demote,
+  then regenerate. Never edit known_issues.md by hand.
+  Tracking modelled on analytic_signal_sst/docs/known_issues*.md.
+-->
+
+## Pruning protocol
+
+**Two-tier layout.** `docs/known_issues_detail.md` is the source of truth;
+`docs/known_issues.md` is generated from it by `python3 scripts/build_known_issues_index.py`
+and is the only file read at session start. Each issue is `active` (full body in the index) or
+`demoted` (one-line pointer). Default: **HIGH = active, everything else = demoted.**
+
+**Open work only.** A resolved issue is deleted from this file at once, then the index is
+regenerated; history lives in `git log -p -- docs/known_issues*.md`. Every deferral carries a
+falsifiable **Premise:** / **Falsified by:** pair whose check runs in seconds.
+
+## Issues

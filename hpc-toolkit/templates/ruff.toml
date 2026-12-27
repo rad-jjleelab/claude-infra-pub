@@ -1,0 +1,24 @@
+# Canonical Ruff config — hpc-toolkit / ~/PycharmProjects ecosystem.
+# Single source: ~/.claude/docs/coding-standards.md § Python Linting (Ruff).
+# Standalone form (ruff reads this when pyproject.toml has no [tool.ruff]).
+# Set target-version to the project's Python and known-first-party to its
+# top-level import package. Do NOT invent per-project rule sets.
+
+line-length = 99
+target-version = "py313"   # match the project's Python: py39 / py311 / py312 / py313
+
+[lint]
+select = ["E", "F", "I"]
+ignore = [
+    "E402",  # module-import-not-at-top — intentional in scripts/notebooks
+    "E501",  # line-too-long — the formatter owns wrapping, not the linter
+    "E731",  # lambda-assignment — acceptable in scientific code
+    "E741",  # ambiguous-variable-name — scientific code uses l, I, O
+    "F401",  # unused-import — pervasive facade re-exports; KEEP, don't strip
+    "F811",  # redefined-while-unused — lazy-import / fixture patterns
+    "F821",  # undefined-name — false positives from TYPE_CHECKING imports
+    "F841",  # unused-variable — intentional in test assertions
+]
+
+[lint.isort]
+known-first-party = []   # set to the project's top-level import package

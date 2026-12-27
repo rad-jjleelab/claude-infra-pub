@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "High-fidelity Marker recipe for math-heavy papers. Used by /pdf-convert and the single-paper path of /pdf-bulk local.",
+
+  "marker_cli": {
+    "output_format": "markdown",
+    "use_llm": false,
+    "redo_inline_math": true,
+    "force_ocr": false,
+    "workers": 4,
+    "_force_ocr_note": "Default false: most journal PDFs have a clean embedded text layer, so surya re-OCR wastes time AND can corrupt math glyphs. Enable per-invocation via convert_single.sh --force-ocr for true scans / garbled layers."
+  },
+
+  "llm_service": {
+    "name": "marker.services.claude.ClaudeService",
+    "claude_model_name": "claude-sonnet-4-6",
+    "env_var": "ANTHROPIC_API_KEY",
+    "max_retries": 3,
+    "timeout_seconds": 120
+  },
+
+  "figure_policy_default": "extract",
+
+  "autochecker": {
+    "f_risk_warn": 0.05,
+    "f_risk_block": 0.20,
+    "flag_rules": {
+      "unbalanced_delimiters": true,
+      "empty_span": true,
+      "display_block_lacks_math_token": true,
+      "repeated_token_run": true,
+      "inline_span_exceeds_chars": 300,
+      "free_backslash_command_outside_math": true,
+      "page_break_inside_math_block": true
+    }
+  },
+
+  "verification": {
+    "sample_display_count": 3,
+    "sample_inline_count": 5,
+    "include_all_flagged": true,
+    "mismatch_reject_threshold": 0.20
+  },
+
+  "notes": [
+    "claude_model_name defaults to claude-sonnet-4-6 — ~5x cheaper than Opus, still math-capable for inline-math repair.",
+    "Flip to claude-opus-4-6 (or claude-opus-4-7 flagship) for hardest math; flip to any provider supported by Marker's LLM service enum.",
+    "workers=4 tuned for M3 Max + 32 GB RAM; halve on OOM."
+  ]
+}

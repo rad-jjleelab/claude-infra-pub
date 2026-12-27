@@ -1,0 +1,740 @@
+#!/usr/bin/python3 -I
+"""claude-infra pre-push gate — fail-closed. Installed as <common .git>/hooks/pre-push by
+bin/install_claude_infra_hooks.sh (an operator step), together with its POLICY — the gitleaks
+config, the waiver file and the allowlist conf — and a sha256 manifest pinning all of them
+(claude-infra-gate.sha256). Installed, the gate reads its policy ONLY from its own directory and
+refuses (REFUSE=pin_mismatch) unless every pinned file still matches the manifest; nothing is read
+from the working tree or the pushed commit, both of which the pusher controls (fix round 1, D5:
+a pushed `email .*` waiver, an uncommitted toml edit and an inline `gitleaks:allow` each passed).
+Run from a tracked checkout (tests, `--dry-run`) it reads the files beside it and ../bin/.
+
+Operator rulings, 2026-11-03 (verbatim):
+  "Secrets such as Claude account information and account-related keys must never leave this
+  MacBook."
+  "5. Add a pre-push gate that refuses unless the target is the one allowlisted private repo and
+  gitleaks passes."
+
+Refuses (exit 1, `REFUSE=<reason>` on stderr) unless ALL of:
+  1. the remote is ALLOWED_REMOTE_NAME with exactly ALLOWED_REMOTE_URL
+     (bin/claude_infra_remote.conf), both as git passes them and as `git remote get-url --push
+     --all` reports them, and ssh really goes to GitHub: no GIT_SSH, GIT_SSH_COMMAND or
+     core.sshCommand, the `ssh` git will run is the pinned one, and `ssh -G <host>` reports
+     HostName github.com (or ssh.github.com) with no ProxyCommand/ProxyJump (fix round 2, D2: a
+     `Host github.com / HostName evil` block in ~/.ssh/config passed every URL check);
+  2. exactly one ref is pushed, refs/heads/<b> → refs/heads/<b>, where <b> starts with one of
+     ALLOWED_BRANCH_PREFIXES and is plain path segments (branch_allowed); never DEFAULT_BRANCH,
+     which GitHub protects and which lands only by pull request (DRAFT 2026-12-18, operator
+     review pending; replaces "only ALLOWED_BRANCH → ALLOWED_BRANCH"); no delete; and, when the
+     branch already exists on the remote, a fast-forward of a tip that exists locally. A new
+     branch is scanned over all of its history, except what is already on the remote's
+     DEFAULT_BRANCH (remote_default_tip; DRAFT 2026-12-21, operator review pending);
+  3. `gh api repos/<GITHUB_REPO>` reports visibility EXPECTED_VISIBILITY (conf; absent = private,
+     the 2026-11-03 ruling), full_name exactly GITHUB_REPO and fork false (a URL cannot tell a
+     private repo from the same name made public, and gh follows rename/transfer redirects; a
+     failed or missing check refuses). DRAFT 2026-12-20, operator review pending: replaces
+     `.private == true` so that claude-infra can be published without bypassing the gate;
+  4. gitleaks is installed and passes `gitleaks git` over the pushed range (all history on a first
+     push, less the remote DEFAULT_BRANCH's) and `gitleaks dir` over the pushed commit's tree (archives unpacked), with the installed
+     claude-infra-gitleaks.toml, `--ignore-gitleaks-allow`, and no .gitleaksignore (the pushed
+     tree's or the working tree's: both are pusher-controlled);
+  5. the mandate scan finds nothing in the pushed range (added lines, binary content included via
+     `--text`; commit messages; author and committer names and emails; every path, compared
+     case-insensitively) or the pushed tree's
+     paths: email addresses other than GitHub noreply,
+     Anthropic noreply, RFC 2606/6761 reserved test domains and the `git@github.com` SSH user;
+     Claude-Session trailers; claude.ai session/share/chat URLs; Anthropic keys; private keys;
+     Claude account fields; subject labels; denylisted paths (*.env, .credentials*, *.pem,
+     *.key, *.p12, id_rsa/id_ed25519, settings.local.json, .claude.json*, remote-settings.json*,
+     history*.jsonl, .claude/, skills/synced/, skills/.trash/, sessions/, projects/<slug>/*.jsonl);
+     binary files (`binary-file`, so a zip or sqlite of account state cannot slip through),
+     decided from the bytes as well as numstat, so `.gitattributes` cannot relabel a binary.
+     DRAFT 2026-12-20 (operator review pending; pre-publication review blockers 1 and 4), for
+     PHI from private projects: DICOM PHI attributes with a value, labelled DOB/MRN, SSN-shaped
+     numbers, DICOM caret person names, BIDS sessions named by date; data-like files
+     (`data-file`: tables, imaging, arrays, archives, documents, .lfsconfig); REDCap/DICOM/
+     sourcedata/PHI paths (`phi-path`); a clean/smudge `filter=` in a pushed .gitattributes
+     (`attributes-filter`: git-lfs content is uploaded unscanned); the pushed branch name; and
+     every content rule again on the text with split literals (`"sub""ject"`) joined.
+     A reviewed finding is waived only by a line `<rule-id> <regex>` in the INSTALLED
+     claude-infra-gate.allow, matched against the finding's full text (an operator reinstall).
+Findings print rule, commit and file:line — never the matched value (emails show only the domain).
+
+`claude-infra-pre-push --dry-run [<rev>]` runs checks 4–5 over all history up to <rev> (default
+HEAD) without gh or refs: the operator's pre-flight before the first push.
+
+Trusted programs (fix round 2, D6): the interpreter is /usr/bin/python3 -I (the shebang; no PATH,
+no user site), git is /usr/bin/git, and — installed — gh, gitleaks and ssh are the absolute paths
+the installer pinned in the manifest as `<sha256>  tool:<name>=<path>`, refused if missing or
+changed (a `brew upgrade` means the operator re-runs the installer). A shim earlier on PATH is
+never run. Run from a tracked checkout (tests) they are looked up on PATH.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ZERO = "0" * 40
+GIT = "/usr/bin/git" if os.access("/usr/bin/git", os.X_OK) else "git"
+TOOLS = ("gh", "gitleaks", "ssh")
+SSH_HOSTS = ("github.com", "ssh.github.com")
+HERE = Path(os.path.abspath(__file__)).parent  # not resolve(): the installed copy's own directory
+MANIFEST = HERE / "claude-infra-gate.sha256"
+PINNED = ("claude-infra-gitleaks.toml", "claude-infra-gate.allow", "claude_infra_remote.conf")
+
+# Built from pieces so this file never matches its own rules when the gate scans claude-infra.
+_ACCT = "|".join(a + b for a, b in (("organization", "Uuid"), ("account", "Uuid"),
+                                    ("oauth", "Account"), ("email", "Address")))
+RULES_CONTENT: list[tuple[str, re.Pattern[str]]] = [
+    ("claude-session-url", re.compile(r"claude\.ai/(?:code/)?(?:session|share|chat)")),
+    ("anthropic-key", re.compile("sk-" + r"ant-[A-Za-z0-9_\-]{8,}")),
+    ("private-key", re.compile("-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----")),
+    ("account-field", re.compile(r"\b(?:" + _ACCT + r")\b")),
+    ("subject-label", re.compile(r"(?<![0-9])108[0-9]{3}(?![0-9])")),
+    # PHI shapes (DRAFT 2026-12-20, operator review pending; pre-publication review, blocker 1).
+    # Each needs a VALUE next to the label, so prose that names the field ("never commit MRNs")
+    # passes. Calibrated against claude-infra's full history: 0 hits each.
+    ("dicom-phi-tag", re.compile(
+        r"\b(?:Patient(?:Name|BirthDate|BirthTime|ID|Sex|Age|Address|TelephoneNumbers"
+        r"|MotherBirthName)|OtherPatient(?:IDs|Names)|AccessionNumber|ReferringPhysicianName"
+        r"|PerformingPhysicianName|InstitutionName|InstitutionAddress"
+        r"|(?:Study|Series|Acquisition|Content)(?:Date|Time|DateTime))\b"
+        r"\s*[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9^]")),
+    ("dicom-phi-tag", re.compile(r"\(0010,\s*00(?:10|20|30|40)\)\s*\S")),
+    ("labelled-dob", re.compile(r"(?i)\b(?:dob|date[ _-]?of[ _-]?birth|birth[ _-]?date)\b"
+                                r"\W{0,4}\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}")),
+    ("labelled-mrn", re.compile(r"(?i)\b(?:mrn|medical[ _-]?record[ _-]?(?:number|no|num|#))"
+                                r"\b\W{0,4}\d[\d-]{4,}")),
+    ("ssn", re.compile(r"(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])")),
+    ("dicom-person-name", re.compile(r"(?<![A-Za-z0-9^\\])[A-Z][A-Za-z'\-]{1,30}\^[A-Z]"
+                                     r"[A-Za-z'\-]{1,30}(?:\^[A-Za-z'\-]*)*(?![A-Za-z0-9{(])")),
+    ("bids-session-date", re.compile(r"\bses-(?:19|20)[0-9]{6}(?:T?[0-9]{4,6})?\b")),
+]
+# A literal split with adjacent quotes (`"sub""ject"`, `'a' + 'b'`) evades every regex above and
+# the history scrub (review blocker 4). The identifier rules also run on the text with such
+# joins removed; field-name rules do not (a split key name is how this repo's own tests spell
+# fixtures, and is not how a value leaks).
+SPLIT_LITERAL = re.compile(r"""(?<=[A-Za-z0-9])(?:""|''|"\s*\+\s*"|'\s*\+\s*'|"\s+"|'\s+')"""
+                           r"(?=[A-Za-z0-9])")
+JOIN_RULES = {"subject-label", "labelled-dob", "labelled-mrn", "ssn", "bids-session-date"}
+TRAILER = re.compile(r"(?im)^[ \t]*Claude-" + r"Session[ \t]*:")
+EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+RESERVED_TLDS = (".test", ".example", ".invalid", ".localhost")
+RESERVED_DOMAINS = ("example.com", "example.org", "example.net")
+# The site's HPC login hosts, as a regex fullmatched against the lower-cased domain: the conf's
+# SSH_LOGIN_HOST_REGEX (2026-12-20: a site value, no longer built into the gate). Unset or
+# empty: no allowance, so every `<user>@<host>` is treated as an email address. configure()
+# sets it from the conf before any scan.
+SSH_LOGIN_HOSTS: re.Pattern[str] | None = None
+
+
+def configure(conf: dict[str, str]) -> None:
+    """Apply the conf's site values to the scan (SSH_LOGIN_HOST_REGEX)."""
+    global SSH_LOGIN_HOSTS
+    rx = conf.get("SSH_LOGIN_HOST_REGEX", "").strip()
+    try:
+        SSH_LOGIN_HOSTS = re.compile(rx) if rx else None
+    except re.error:
+        die("no_allowlist", "SSH_LOGIN_HOST_REGEX in the conf is not a valid regex.")
+DENY_PATHS = ("*.env", ".env", ".credentials*", "*.pem", "*.key", "*.p12", "id_rsa*",
+              "id_ed25519*", "id_ecdsa*", "settings.local.json", ".claude.json*",
+              "remote-settings.json*", "history*.jsonl")
+DENY_DIRS = (".claude/", "skills/synced/", "skills/.trash/", "sessions/")  # case-insensitive
+# Data-like files never belong in claude-infra (DRAFT 2026-12-20): tables, imaging, arrays,
+# archives, documents. A reviewed exception is a `data-file <regex>` line in the allow file.
+DENY_DATA = ("*.csv", "*.tsv", "*.xls", "*.xlsx", "*.xlsm", "*.ods", "*.dcm", "*.ima",
+             "*.nii", "*.nii.gz", "*.mgz", "*.mat", "*.h5", "*.hdf5", "*.he5", "*.parquet",
+             "*.feather", "*.npy", "*.npz", "*.pkl", "*.pickle", "*.sav", "*.dta", "*.rds",
+             "*.rdata", "*.sqlite", "*.sqlite3", "*.db", "*.zip", "*.tar", "*.tgz", "*.gz",
+             "*.bz2", "*.xz", "*.7z", "*.rar", "*.pdf", "*.docx", "*.pptx", ".lfsconfig")
+PHI_PATH = re.compile(r"(?i)redcap|(?:^|/)(?:dicoms?|sourcedata|phi)(?:/|$)")
+
+
+def die(reason: str, detail: str = "") -> None:
+    print(f"\n⛔ claude-infra pre-push gate: REFUSING the push.\n   {detail}".rstrip(),
+          file=sys.stderr)
+    print(f"REFUSE={reason}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _git_env() -> dict[str, str]:
+    # Keep GIT_DIR/GIT_WORK_TREE (git sets them for hooks) but drop injected configuration.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY",
+                                 "GIT_CONFIG_VALUE"))}
+
+
+def git(*args: str) -> str:
+    r = subprocess.run([GIT, *args], capture_output=True, encoding="utf-8", errors="replace",
+                       env=_git_env())
+    if r.returncode != 0:
+        die("git_error", f"git {' '.join(args[:3])} failed: {r.stderr.strip()[:200]}")
+    return r.stdout.strip()
+
+
+def installed_mode() -> bool:
+    """True when this file runs from a git directory's hooks/ (as git runs it) or beside a
+    manifest."""
+    return MANIFEST.exists() or (HERE.name == "hooks" and (HERE.parent / "HEAD").is_file())
+
+
+def _pins() -> dict[str, str]:
+    try:
+        lines = MANIFEST.read_text().splitlines()
+    except OSError:
+        return {}
+    out = {}
+    for line in lines:
+        parts = line.split("  ", 1)
+        if len(parts) == 2:
+            out[parts[1]] = parts[0]
+    return out
+
+
+def tool(name: str) -> str | None:
+    """The program to run for `name`: installed, the manifest's pinned absolute path, verified by
+    sha256 (refuses on a mismatch); from a tracked checkout, PATH."""
+    if not installed_mode():
+        return shutil.which(name)
+    for key, sha in _pins().items():
+        if key.startswith(f"tool:{name}="):
+            path = key.split("=", 1)[1]
+            try:
+                got = _sha256(Path(path))
+            except OSError:
+                got = None
+            if got != sha:
+                die("tool_pin_mismatch", f"{path} ({name}) is missing or changed since the gate "
+                    "was installed: the operator re-runs bin/install_claude_infra_hooks.sh after "
+                    "reviewing it.")
+            return path
+    return None
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_pins() -> None:
+    """Installed: every policy file and this gate must match the operator's manifest."""
+    if not installed_mode():
+        return
+    try:
+        lines = MANIFEST.read_text().splitlines()
+    except OSError:
+        die("pin_mismatch", f"{MANIFEST} is missing: re-run bin/install_claude_infra_hooks.sh "
+            "(operator).")
+    pins = {}
+    for line in lines:
+        parts = line.split("  ", 1)
+        if len(parts) == 2:
+            pins[parts[1]] = parts[0]
+    me = Path(os.path.abspath(__file__)).name
+    for name in (me, *PINNED):
+        want = pins.get(name)
+        try:
+            got = _sha256(HERE / name)
+        except OSError:
+            got = None
+        if not want or got != want:
+            die("pin_mismatch", f"{HERE / name} does not match the installed manifest; the gate's "
+                "policy was changed outside bin/install_claude_infra_hooks.sh.")
+
+
+def policy_conf_path() -> Path:
+    beside = HERE / "claude_infra_remote.conf"
+    return beside if beside.exists() or installed_mode() else HERE.parent / "bin" / beside.name
+
+
+BRANCH_PREFIX_RE = re.compile(r"[a-z][a-z0-9-]*/")
+BRANCH_REST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+
+
+def branch_allowed(branch: str, prefixes: list[str]) -> bool:
+    """A pushable branch: <prefix><name>, plain path segments only (no `..`, no `.lock` end,
+    nothing git would read as a revision expression). Kept identical to the guard's copy."""
+    for p in prefixes:
+        if branch.startswith(p):
+            rest = branch[len(p):]
+            return (bool(BRANCH_REST_RE.fullmatch(rest)) and ".." not in rest
+                    and not rest.endswith((".lock", ".")))
+    return False
+
+
+def load_conf(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def email_ok(addr: str, *, in_content: bool = True) -> bool:
+    """Mandated noreply forms, reserved test domains, and the SSH transport user; in content
+    (not commit identities), also `<user>@<host>` SSH targets on a login host that the conf's
+    SSH_LOGIN_HOST_REGEX names (none when it is unset).
+
+    Operator decision, 2026-11-04 (verbatim): "Prepare the change on a claude-infra branch: the
+    narrowed email pattern, plus placeholder edits." The first push was refused on 31 `email`
+    findings that were all ssh/rsync destinations such as `<user>@<login node>.<site domain>` —
+    hostnames, not mailboxes. Only the exact login-host shapes in SSH_LOGIN_HOSTS pass, whatever
+    the local part; the site's bare domain, its other hosts and every other address on it are
+    still refused. Commit author/committer identities never get this allowance
+    (`in_content=False`): those must be noreply, and `<user>@<login host>` is what git invents
+    on a cluster with no user.email set. Bare ssh aliases (`<user>@<alias>`) have no TLD and
+    never match EMAIL, so they need no rule.
+
+    Institutional mailboxes (`<local>@<institution domain>`) are personal identifiers and must
+    not leave the Mac (operator ruling 2026-11-04): the domain is generic, the address is not.
+    No institutional mailbox waiver exists or is implied; only login-host subdomains pass.
+
+    DRAFT 2026-12-18 (operator review pending): `noreply@github.com` passes too. It is GitHub's
+    own web-flow committer on every pull request merged on github.com (552da5c, PR #1). Once
+    main lands only by PR, every branch's history holds such commits, and a new branch is scanned
+    over all of its history, so without this every branch push would refuse.
+    """
+    a = addr.lower()
+    d = a.rpartition("@")[2]
+    if d == "users.noreply.github.com" or a in ("noreply@anthropic.com", "git@github.com",
+                                                 "noreply@github.com"):
+        return True
+    if in_content and SSH_LOGIN_HOSTS is not None and SSH_LOGIN_HOSTS.fullmatch(d):
+        return True
+    return d in RESERVED_DOMAINS or d.endswith(RESERVED_TLDS) or \
+        any(d.endswith("." + r) for r in RESERVED_DOMAINS)
+
+
+class Findings:
+    """Collects redacted findings, minus those waived by the allow file."""
+
+    def __init__(self, allow: list[tuple[str, re.Pattern[str]]]) -> None:
+        self.allow = allow
+        self.items: list[str] = []
+
+    def add(self, rule: str, where: str, text: str) -> None:
+        if any(r == rule and p.fullmatch(text) for r, p in self.allow):
+            return
+        shown = f"…@{text.rpartition('@')[2]}" if rule == "email" else f"[{len(text)} chars]"
+        self.items.append(f"   {rule:22s} {where}  {shown}")
+
+    def scan_text(self, text: str, where: str) -> None:
+        for m in EMAIL.finditer(text):
+            if not email_ok(m.group(0)):
+                self.add("email", where, m.group(0))
+        joined = SPLIT_LITERAL.sub("", text)
+        for rule, rx in RULES_CONTENT:
+            seen = set()
+            for variant in (text, joined) if joined != text and rule in JOIN_RULES else (text,):
+                for m in rx.finditer(variant):
+                    if m.group(0) not in seen:
+                        seen.add(m.group(0))
+                        self.add(rule, where, m.group(0))
+
+
+def load_allow() -> list[tuple[str, re.Pattern[str]]]:
+    """Waivers from the allow file beside the gate (installed: pinned by the manifest)."""
+    out = []
+    try:
+        text = (HERE / "claude-infra-gate.allow").read_text()
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and " " in line:
+            rule, rx = line.split(None, 1)
+            try:
+                out.append((rule, re.compile(rx)))
+            except re.error:
+                die("allow_file_invalid", f"bad regex in claude-infra-gate.allow ({rule}).")
+    return out
+
+
+def denied_path(path: str) -> bool:
+    """Case-insensitive (fix round 2, D13): on this Mac History.JSONL IS history.jsonl."""
+    low = path.lower()
+    base = low.rsplit("/", 1)[-1]
+    if any(fnmatch.fnmatchcase(base, p.lower()) for p in DENY_PATHS):
+        return True
+    if any(f"/{d.lower()}" in "/" + low for d in DENY_DIRS):
+        return True
+    return bool(re.search(r"(^|/)projects/[^/]+/[^/]+\.jsonl$", low))
+
+
+def scan_path(f: Findings, path: str, where: str) -> None:
+    """Every path check: denylisted, data-like, PHI-named, and the content rules on the name."""
+    if denied_path(path):
+        f.add("denylisted-path", where, path)
+    base = path.lower().rsplit("/", 1)[-1]
+    if any(fnmatch.fnmatchcase(base, p) for p in DENY_DATA):
+        f.add("data-file", where, path)
+    if PHI_PATH.search(path):
+        f.add("phi-path", where, path)
+    f.scan_text(path, where)
+
+
+def _has_nul(data: bytes) -> bool:
+    return b"\0" in data[:8000]  # git's own heuristic, without .gitattributes
+
+
+def binary_blobs(ranges: list[str]) -> list[tuple[str, str]]:
+    """(commit, path) for every blob added or changed in `ranges` whose bytes look binary.
+
+    Decided from the bytes, not from `numstat`: a pushed `.gitattributes` line such as `*.zip diff`
+    makes numstat print line counts for a binary, which slipped a zip past the binary refusal
+    (pre-publication review XB1)."""
+    raw = git("-c", "core.quotePath=false", "log", "--raw", "--no-abbrev", "--no-renames",
+              "--diff-merges=first-parent", "--format=%x1eCOMMIT %H", *ranges)
+    want: list[tuple[str, str, str]] = []
+    sha = ""
+    for line in raw.split("\n"):
+        if line.startswith("\x1eCOMMIT "):
+            sha = line.split()[1][:10]
+        elif line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            fields = meta.split()
+            if len(fields) >= 5 and fields[4][0] in "AMT" and fields[1] != "160000":
+                want.append((sha, path, fields[3]))
+    if not want:
+        return []
+    r = subprocess.run([GIT, "cat-file", "--batch"], input="".join(f"{b}\n" for *_, b in want)
+                       .encode(), capture_output=True, env=_git_env())
+    if r.returncode != 0:
+        die("git_error", "git cat-file --batch failed while checking for binary files.")
+    out, pos, hits = r.stdout, 0, []
+    for commit, path, _ in want:
+        nl = out.index(b"\n", pos)
+        header = out[pos:nl].split()
+        if len(header) < 3 or header[1] == b"missing":
+            die("git_error", f"blob for {path} is missing.")
+        size = int(header[2])
+        if _has_nul(out[nl + 1:nl + 1 + size]):
+            hits.append((commit, path))
+        pos = nl + 1 + size + 1
+    return hits
+
+
+def mandate_scan(rev: str, ranges: list[str], branch: str = "") -> list[str]:
+    """Scan pushed history (ranges), the branch name and the paths of `rev`'s tree; return
+    redacted findings."""
+    f = Findings(load_allow())
+    if branch:
+        f.scan_text(branch, "branch name")
+        if PHI_PATH.search(branch):
+            f.add("phi-path", "branch name", branch)
+    # 1. commit messages and identities
+    log = git("log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", *ranges)
+    for rec in filter(None, (r.strip("\n") for r in log.split("\x1e"))):
+        parts = rec.split("\x1f")
+        if len(parts) < 6:
+            continue
+        sha, an, ae, cn, ce, body = parts[:6]
+        short = sha[:10]
+        for who, addr in (("author", ae), ("committer", ce)):
+            if not email_ok(addr, in_content=False):
+                f.add("email", f"commit {short} {who}", addr)
+        for who, name in (("author", an), ("committer", cn)):  # fix round 2, D13
+            f.scan_text(name, f"commit {short} {who} name")
+        for m in TRAILER.finditer(body):
+            f.add("claude-session-trailer", f"commit {short} message", m.group(0))
+        f.scan_text(body, f"commit {short} message")
+    # 2. every line ever added in the range (merges against their first parent), and its path
+    # --text: binary blobs are scanned as text too (a zip of history.jsonl must not pass unseen).
+    diff = git("-c", "core.quotePath=false", "log", "-p", "--text", "--no-color", "--no-ext-diff",
+               "--no-textconv", "--no-renames", "-U0", "--diff-merges=first-parent",
+               "--format=%x1eCOMMIT %H", *ranges)
+    sha, path, lineno = "", "", 0
+    for line in diff.split("\n"):
+        if line.startswith("\x1eCOMMIT "):
+            sha = line.split()[1][:10]
+        elif line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else line[4:]
+            if path != "/dev/null":
+                scan_path(f, path, f"commit {sha} {path}")
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            lineno = int(m.group(1)) if m else 0
+        elif line.startswith("+"):
+            f.scan_text(line[1:], f"commit {sha} {path}:{lineno}")
+            lineno += 1
+    # 3. binary files added or changed in the range: refused unless waived by path
+    flagged: set[tuple[str, str]] = set()
+    nums = git("-c", "core.quotePath=false", "log", "--numstat", "--no-renames",
+               "--diff-merges=first-parent", "--format=%x1eCOMMIT %H", *ranges)
+    for line in nums.split("\n"):
+        if line.startswith("\x1eCOMMIT "):
+            sha = line.split()[1][:10]
+        elif line.startswith("-\t-\t"):
+            f.add("binary-file", f"commit {sha} {line[4:]}", line[4:])
+            flagged.add((sha, line[4:]))
+    for commit, path in binary_blobs(ranges):  # attribute-proof second opinion
+        if (commit, path) not in flagged:
+            f.add("binary-file", f"commit {commit} {path}", path)
+    # 4. the pushed tree as it stands: paths only (content was scanned above and by gitleaks dir)
+    tree = git("-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", rev).splitlines()
+    for p in tree:
+        scan_path(f, p, f"tree path {p}")
+    # 5. no clean/smudge filter may stand between what is scanned and what is stored: git-lfs
+    # uploads the real content outside this push, where nothing scans it.
+    for p in tree:
+        if p == ".gitattributes" or p.endswith("/.gitattributes"):
+            if re.search(r"(?m)^[^#\n]*\bfilter=", git("show", f"{rev}:{p}")):
+                f.add("attributes-filter", f"tree {p}", p)
+    return f.items
+
+
+def run_gitleaks(top: str, rev: str, ranges: list[str]) -> None:
+    gl = tool("gitleaks")
+    if not gl:
+        die("gitleaks_missing", "gitleaks is not installed (brew install gitleaks); the gate "
+            "refuses rather than push unscanned.")
+    cfg = HERE / "claude-infra-gitleaks.toml"
+    if not cfg.is_file():
+        die("gitleaks_config_missing", f"{cfg} not found.")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # No .gitleaksignore (an empty directory stands in for the default ".") and no inline
+    # gitleaks:allow: both live in the pushed tree or the working tree, which the pusher controls.
+    noignore = tempfile.mkdtemp(prefix="claude-infra-gate-noignore-")
+    common = ["--config", str(cfg), "--redact", "--no-banner", "--exit-code", "1",
+              "--ignore-gitleaks-allow", "--gitleaks-ignore-path", noignore]
+    # One call over all the revisions: an exclusion (^<sha>) only means something beside the
+    # range it trims. gitleaks splits --log-opts on spaces; revisions are bare hex or a..b.
+    rng = " ".join(ranges)
+    r = subprocess.run([gl, "git", top, f"--log-opts={rng}", *common], env=env, cwd=noignore)
+    if r.returncode == 1:
+        die("gitleaks_history", f"gitleaks found secrets in the pushed range {rng} (redacted "
+            "above). Rewrite the history; never baseline a real secret.")
+    if r.returncode != 0:
+        die("gitleaks_error", f"gitleaks git exited {r.returncode}.")
+    with tempfile.TemporaryDirectory(prefix="claude-infra-gate-") as tmp:
+        arch = subprocess.run([GIT, "archive", "--format=tar", rev], capture_output=True,
+                              env=_git_env())
+        if arch.returncode != 0:
+            die("git_error", "git archive of the pushed commit failed.")
+        if subprocess.run(["/usr/bin/tar" if os.path.exists("/usr/bin/tar") else "tar", "-x",
+                           "-C", tmp], input=arch.stdout).returncode != 0:
+            die("git_error", "could not unpack the pushed tree for scanning.")
+        r = subprocess.run([gl, "dir", tmp, "--max-archive-depth", "8", *common], env=env,
+                           cwd=noignore)
+        if r.returncode == 1:
+            die("gitleaks_tree", "gitleaks found secrets in the pushed tree (redacted above).")
+        if r.returncode != 0:
+            die("gitleaks_error", f"gitleaks dir exited {r.returncode}.")
+
+
+VISIBILITY_JQ = '[.visibility, .full_name, (.fork | tostring)] | join(" ")'
+
+
+def expected_visibility(conf: dict[str, str]) -> str:
+    """EXPECTED_VISIBILITY from the pinned conf; absent means the original ruling, private."""
+    want = conf.get("EXPECTED_VISIBILITY", "private")
+    if want not in ("private", "public"):
+        die("no_allowlist", f"EXPECTED_VISIBILITY must be private or public (got {want!r}).")
+    return want
+
+
+def check_visibility(repo: str, want: str) -> None:
+    """The target is exactly GITHUB_REPO (not a rename/transfer redirect, not a fork) with the
+    visibility the operator pinned in the conf.
+
+    Replaces check_private (DRAFT 2026-12-20, operator review pending): the 2026-11-03 ruling
+    required a private target; the operator now plans to publish claude-infra. Which one applies
+    is EXPECTED_VISIBILITY in the installed conf, so changing it is an operator reinstall, and a
+    repo whose visibility flips under a clone refuses until the operator says which is meant."""
+    gh = tool("gh")
+    if not gh or not repo:
+        die("visibility_unchecked", "gh is not installed (or GITHUB_REPO is unset): cannot prove "
+            f"the target repository is {want}.")
+    try:
+        r = subprocess.run([gh, "api", f"repos/{repo}", "--jq", VISIBILITY_JQ],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        die("visibility_unchecked", "gh api timed out.")
+    if r.returncode != 0:
+        die("visibility_unchecked", f"gh api repos/{repo} failed (rc={r.returncode}).")
+    got = r.stdout.split()
+    if len(got) != 3:
+        die("visibility_unchecked", f"unexpected gh api answer {r.stdout.strip()!r}.")
+    vis, full_name, fork = got
+    if full_name != repo or fork != "false":
+        die("repo_identity", f"gh resolved {repo} to {full_name!r} (fork={fork}): a renamed, "
+            "transferred or forked repository is not the allowlisted one.")
+    if vis != want:
+        die(f"not_{want}", f"{repo} is {vis}, but the installed conf expects {want}. If the "
+            "change is intended, the operator sets EXPECTED_VISIBILITY and re-runs "
+            "bin/install_claude_infra_hooks.sh.")
+
+
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def remote_default_tip(repo: str, default: str) -> str | None:
+    """The remote DEFAULT_BRANCH's tip as GitHub reports it, when this clone holds that commit.
+
+    Everything reachable from it is already on the remote, so scanning it again sends nothing new
+    past the gate; it only refused every new branch over findings that had already landed (the
+    gate's own test fixtures, 2026-12-21). DRAFT 2026-12-21, operator review pending.
+
+    The answer comes from GitHub through the pinned gh, after check_visibility proved `repo` is
+    the allowlisted repository, never from refs/remotes/*, which any local command can move.
+    Commit ids name their whole ancestry, so a tip this clone holds stands for exactly the history
+    GitHub has. Returns None (the caller scans everything, as before) when gh fails, the answer is
+    not a commit id, or the commit is not here."""
+    gh = tool("gh")
+    if not gh or not repo or not default:
+        return None
+    try:
+        r = subprocess.run([gh, "api", f"repos/{repo}/branches/{default}", "--jq",
+                            ".commit.sha"], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not SHA_RE.fullmatch(sha):
+        return None
+    if subprocess.run([GIT, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True,
+                      env=_git_env()).returncode != 0:
+        return None
+    return sha
+
+
+def check_ssh_route(url: str) -> None:
+    """The allowlisted URL is only as good as the route ssh takes to its host."""
+    m = re.match(r"^(?:ssh://)?(?:[^@/]+@)?([^:/]+)[:/]", url)
+    if not m:
+        die("ssh_route", f"cannot read the host of {url!r}.")
+    host = m.group(1)
+    for var in ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_PROXY_COMMAND"):
+        if os.environ.get(var):
+            die("ssh_route", f"{var} is set: the transport would not be the pinned ssh.")
+    r = subprocess.run([GIT, "config", "--get", "core.sshCommand"], capture_output=True,
+                       text=True, env=_git_env())
+    if r.returncode == 0 and r.stdout.strip():
+        die("ssh_route", "core.sshCommand is set: the transport would not be the pinned ssh.")
+    ssh = tool("ssh")
+    if not ssh:
+        die("ssh_route", "ssh is not pinned (operator: re-run bin/install_claude_infra_hooks.sh).")
+    on_path = shutil.which("ssh")  # what git itself will run for the transport
+    if not on_path or os.path.realpath(on_path) != os.path.realpath(ssh):
+        die("ssh_route", f"the ssh on PATH ({on_path}) is not the pinned {ssh}.")
+    try:
+        r = subprocess.run([ssh, "-G", host], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        die("ssh_route", "`ssh -G` could not run.")
+    if r.returncode != 0:
+        die("ssh_route", f"`ssh -G {host}` failed (rc={r.returncode}).")
+    cfg: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.strip().partition(" ")
+        cfg.setdefault(k.lower(), v.strip())
+    if cfg.get("hostname", "").lower() not in SSH_HOSTS:
+        die("ssh_route", f"ssh routes {host} to {cfg.get('hostname')!r}, not GitHub (check "
+            "~/.ssh/config for a Host block that rewrites it).")
+    for k in ("proxycommand", "proxyjump", "remotecommand", "localcommand"):
+        if cfg.get(k, "none").lower() not in ("none", ""):
+            die("ssh_route", f"ssh to {host} sets {k}: the push would not go straight to GitHub.")
+
+
+def report(findings: list[str]) -> None:
+    if findings:
+        print("\n".join(findings[:200]), file=sys.stderr)
+        if len(findings) > 200:
+            print(f"   … and {len(findings) - 200} more", file=sys.stderr)
+        die("mandate_scan", f"{len(findings)} finding(s): Claude account data, personal email, "
+            "keys, subject labels, PHI-shaped values, data files or denylisted paths would leave "
+            "this MacBook. Purge them from "
+            "history, or — after review — waive one in hooks/claude-infra-gate.allow and have the "
+            "operator re-run bin/install_claude_infra_hooks.sh.")
+
+
+def main(argv: list[str]) -> int:
+    verify_pins()
+    top = git("rev-parse", "--show-toplevel")
+    conf_path = policy_conf_path()
+    conf = load_conf(conf_path)
+    configure(conf)
+
+    if argv[1:2] == ["--dry-run"]:
+        # Operator pre-flight: the same scans, with the policy beside this gate.
+        rev = git("rev-parse", "--verify", (argv[2] if len(argv) > 2 else "HEAD") + "^{commit}")
+        run_gitleaks(top, rev, [rev])
+        report(mandate_scan(rev, [rev]))
+        print("claude-infra gate dry run: clean", file=sys.stderr)
+        return 0
+
+    name, url = conf.get("ALLOWED_REMOTE_NAME"), conf.get("ALLOWED_REMOTE_URL")
+    default, prefixes = conf.get("DEFAULT_BRANCH"), conf.get("ALLOWED_BRANCH_PREFIXES", "").split()
+    if not (name and url and default and prefixes) or not all(
+            BRANCH_PREFIX_RE.fullmatch(p) for p in prefixes):
+        die("no_allowlist", f"{conf_path} is missing or incomplete.")
+    remote, remote_url = (argv[1:3] + ["", ""])[:2]
+    if remote != name or remote_url != url:
+        die("remote_not_allowlisted", f"push target {remote!r} → {remote_url!r}; only {name} → "
+            f"{url} is allowed.")
+    r = subprocess.run([GIT, "remote", "get-url", "--push", "--all", name], capture_output=True,
+                       text=True, env=_git_env())
+    if r.returncode != 0 or r.stdout.split() != [url]:
+        die("remote_url_mismatch",
+            f"`git remote get-url --push --all {name}` is not exactly {url}.")
+
+    want = expected_visibility(conf)
+    ranges: list[str] = []
+    tip, branch = "", ""
+    lines = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
+    if len(lines) > 1:
+        die("ref_not_allowed", "push one branch at a time.")
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 4:
+            die("bad_input", "unexpected pre-push input line.")
+        lref, lsha, rref, rsha = parts
+        if lsha == ZERO:
+            die("delete", f"deleting {rref} is not allowed.")
+        if rref == f"refs/heads/{default}":
+            die("default_branch", f"{default} is protected on GitHub and lands only by pull "
+                "request: push a branch and open a PR.")
+        short = lref[len("refs/heads/"):] if lref.startswith("refs/heads/") else ""
+        if lref != rref or not branch_allowed(short, prefixes):
+            die("ref_not_allowed", f"only refs/heads/<{'|'.join(prefixes)}…> → the same name "
+                f"may be pushed (got {lref} → {rref}).")
+        if rsha != ZERO:
+            known = subprocess.run([GIT, "cat-file", "-e", f"{rsha}^{{commit}}"],
+                                   capture_output=True, env=_git_env()).returncode == 0
+            ff = known and subprocess.run([GIT, "merge-base", "--is-ancestor", rsha, lsha],
+                                          capture_output=True, env=_git_env()).returncode == 0
+            if not ff:
+                die("not_fast_forward", f"{rref} would not fast-forward from {rsha[:10]} (or that "
+                    "tip is unknown locally): no force pushes.")
+            ranges.append(f"{rsha}..{lsha}")
+        else:
+            ranges.append(lsha)
+        tip, branch = lsha, short
+    if not ranges:
+        return 0  # nothing would be sent
+
+    check_ssh_route(url)
+    check_visibility(conf.get("GITHUB_REPO", ""), want)
+    base = remote_default_tip(conf.get("GITHUB_REPO", ""), default)
+    if base:
+        ranges.append(f"^{base}")
+        print(f"claude-infra gate: not rescanning {default} as GitHub has it ({base[:10]}).",
+              file=sys.stderr)
+    else:
+        print(f"claude-infra gate: could not read {default}'s tip from GitHub, or it is not in "
+              "this clone; scanning the whole pushed history.", file=sys.stderr)
+    run_gitleaks(top, tip, ranges)
+    report(mandate_scan(tip, ranges, branch=branch))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

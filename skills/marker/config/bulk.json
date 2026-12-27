@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Cheaper throughput recipe for /pdf-bulk (corpus conversion). Disables --use_llm by default so per-paper cost is bounded; --force_ocr also off. The autochecker still flags suspicious spans for downstream /pdf-verify.",
+
+  "marker_cli": {
+    "output_format": "markdown",
+    "use_llm": false,
+    "redo_inline_math": false,
+    "force_ocr": false,
+    "workers": 8
+  },
+
+  "llm_service": {
+    "name": "marker.services.claude.ClaudeService",
+    "claude_model_name": "claude-sonnet-4-6",
+    "env_var": "ANTHROPIC_API_KEY",
+    "max_retries": 3,
+    "timeout_seconds": 120,
+    "comment": "Retained for per-paper /pdf-convert --force upgrade paths; unused when use_llm=false at the bulk level."
+  },
+
+  "figure_policy_default": "skip",
+
+  "autochecker": {
+    "f_risk_warn": 0.10,
+    "f_risk_block": 0.30,
+    "flag_rules": {
+      "unbalanced_delimiters": true,
+      "empty_span": true,
+      "display_block_lacks_math_token": true,
+      "repeated_token_run": true,
+      "inline_span_exceeds_chars": 300,
+      "free_backslash_command_outside_math": true,
+      "page_break_inside_math_block": true
+    }
+  },
+
+  "verification": {
+    "sample_display_count": 3,
+    "sample_inline_count": 5,
+    "include_all_flagged": true,
+    "mismatch_reject_threshold": 0.25
+  },
+
+  "hpc_container": {
+    "apptainer_image": "docker://datalab/marker:latest",
+    "docker_image_lsf": "datalab/marker:latest"
+  },
+
+  "notes": [
+    "warn/block thresholds are looser than hifi.json — bulk runs without LLM assistance legitimately have more noise.",
+    "workers=8 tuned for CHPC per-node CPU counts; reduce when running locally.",
+    "Figure policy defaults to 'skip' in bulk to save disk and upload time; the per-paper /pdf-convert override still honors 'extract' / 'describe'."
+  ]
+}

@@ -1,0 +1,230 @@
+{
+  "schema": 1,
+  "note": "Complete labels for fixtures/. Never give this file, or this directory, to a detector. Schema and matching rule: scripts/corpus_score.py.",
+  "fixtures": {
+    "m01.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "feature-envy", "symbols": ["Statement.amount_due"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "data-class", "symbols": ["Account"]}
+      ]
+    },
+    "m02.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "data-class", "symbols": ["ScanResult"]}
+      ],
+      "tolerated": []
+    },
+    "m03.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "message-chains", "symbols": ["badge"]}
+      ],
+      "negatives": [],
+      "tolerated": []
+    },
+    "m04.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "mysterious-name", "symbols": ["remove_expired"]}
+      ],
+      "negatives": [],
+      "tolerated": []
+    },
+    "m05.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "comments", "symbols": ["retry_delay"]}
+      ],
+      "tolerated": []
+    },
+    "m06.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "repeated-switches-selection", "symbols": ["Shape.area", "Renderer", "Shape.kind"]},
+        {"slug": "repeated-switches-ownership", "symbols": ["Renderer.area", "Shape.area"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "feature-envy", "symbols": ["Renderer.area", "Renderer.label"]},
+        {"slug": "duplicated-code", "symbols": ["Renderer.area", "Shape.area"]},
+        {"slug": "primitive-obsession", "symbols": ["Shape"]}
+      ]
+    },
+    "m07.py": {
+      "subset": "held_out",
+      "positives": [
+        {"slug": "feature-envy", "symbols": ["Invoice.penalty"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "data-class", "symbols": ["Customer"]}
+      ]
+    },
+    "m08.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "zero-production-callers", "aliases": ["speculative-generality"], "symbols": ["Transport"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "dead-code", "symbols": ["Transport"]}
+      ]
+    },
+    "m09.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "global-data", "symbols": ["MAX_BATCH"]}
+      ],
+      "tolerated": []
+    },
+    "m10.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "duplicated-code", "symbols": ["inbound_charge", "outbound_charge"]}
+      ],
+      "negatives": [],
+      "tolerated": []
+    },
+    "m11.py": {
+      "subset": "held_out",
+      "positives": [],
+      "negatives": [
+        {"slug": "data-class", "symbols": ["Reading"]}
+      ],
+      "tolerated": [
+        {"slug": "loops", "symbols": ["per_channel"]}
+      ]
+    },
+    "m12.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "temporary-field", "symbols": ["Planner.pending"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "loops", "symbols": ["Planner._fill"]}
+      ]
+    },
+    "m13.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "middle-man", "symbols": ["Storefront"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "lazy-element", "symbols": ["Storefront"]}
+      ]
+    },
+    "m14.py": {
+      "subset": "held_out",
+      "positives": [
+        {"slug": "message-chains", "symbols": ["escalation_target"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "lazy-element", "symbols": ["Lane"]},
+        {"slug": "middle-man", "symbols": ["Lane"]},
+        {"slug": "data-class", "symbols": ["Lane", "Ticket"]}
+      ]
+    },
+    "m15.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "zero-production-callers", "aliases": ["speculative-generality"], "symbols": ["RateLimiter"], "allowed_severity": ["LOW"]},
+        {"slug": "dead-code", "symbols": ["RateLimiter"]}
+      ],
+      "tolerated": []
+    },
+    "m16.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "primitive-obsession", "symbols": ["is_newer", "bump_minor", "is_stable", "parse_version"]}
+      ],
+      "negatives": [],
+      "tolerated": []
+    },
+    "m17.py": {
+      "subset": "held_out",
+      "positives": [
+        {"slug": "duplicated-code", "symbols": ["drift"]}
+      ],
+      "negatives": [],
+      "tolerated": []
+    },
+    "m18.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "mysterious-name", "symbols": ["meanOf"]}
+      ],
+      "tolerated": []
+    },
+    "m19.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "data-clumps", "symbols": ["deposit", "withdraw", "close_out"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "long-parameter-list", "symbols": ["deposit", "withdraw"]},
+        {"slug": "duplicated-code", "symbols": ["deposit", "withdraw"]}
+      ]
+    },
+    "m20.py": {
+      "subset": "held_out",
+      "positives": [
+        {"slug": "mysterious-name", "symbols": ["MAX_ITEMS"]}
+      ],
+      "negatives": [
+        {"slug": "global-data", "symbols": ["MAX_ITEMS"]}
+      ],
+      "tolerated": []
+    },
+    "m21.py": {
+      "subset": "held_out",
+      "positives": [],
+      "negatives": [
+        {"slug": "global-data", "symbols": ["Palette.SHADES"]},
+        {"slug": "mutable-data", "symbols": ["Palette.SHADES"]}
+      ],
+      "tolerated": []
+    },
+    "m22.py": {
+      "subset": "held_out",
+      "positives": [
+        {"slug": "temporary-field", "symbols": ["Uploader.offset"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "repeated-switches-selection", "symbols": ["Uploader"]}
+      ]
+    },
+    "m23.py": {
+      "subset": "tuning",
+      "positives": [
+        {"slug": "speculative-generality", "symbols": ["Formatter.options", "Formatter.__init__"]}
+      ],
+      "negatives": [],
+      "tolerated": [
+        {"slug": "dead-code", "symbols": ["Formatter.options"]}
+      ]
+    },
+    "m24.py": {
+      "subset": "tuning",
+      "positives": [],
+      "negatives": [
+        {"slug": "comments", "symbols": ["clamp_ratio"]}
+      ],
+      "tolerated": []
+    }
+  }
+}

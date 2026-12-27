@@ -1,0 +1,11 @@
+#!/bin/sh
+# pre-push - wrapper installed by bin/install_project_hooks.sh. It starts fast_hooks.py with the
+# interpreter recorded at install time (git config fasthooks.python); nothing is looked up on
+# PATH and no environment is activated. A missing interpreter refuses, so a broken install is
+# never mistaken for a clean run. Bypass once: git push --no-verify
+py="$(git config --get fasthooks.python)"
+if [ -z "$py" ] || [ ! -f "$py" ]; then
+    echo "pre-push: [STOP] fasthooks.python is unset or missing; re-run bin/install_project_hooks.sh" >&2
+    exit 1
+fi
+exec "$py" -I "$(dirname "$0")/fast_hooks.py" pre-push "$@"

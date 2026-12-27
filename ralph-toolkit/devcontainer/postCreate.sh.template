@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# .devcontainer/postCreate.sh — container-side bootstrap (Path A').
+#
+# Canonical source; `sync-sandbox.sh` copies this into
+# `.host-configs/postCreate.sh` so the read-only `/host-configs/`
+# bind-mount in the container sees the latest version. VS Code invokes
+# `bash /host-configs/postCreate.sh` as the devcontainer
+# `postCreateCommand` after the workspace volume is provisioned (empty).
+#
+# Behavior, per SPEC-SUP §14.6 (SHALL run in this exact order):
+#   1. If /workspace/.git is absent, clone from /sandbox-remote into /workspace.
+#   2. cd /workspace.
+#   3. If the clone existed but origin points elsewhere, abort (container
+#      and bare are out of sync — rebuild the container).
+#   4. Pin origin to /sandbox-remote so subsequent fetches/pushes go there.
+#   5-6. Set git identity to the noreply GitHub anonymizer + sandbox display name.
+#   7. Symlink ~/<DOTFOLDER_BASENAME> → staged dotfolder under /host-configs.
+#   8. Copy staged ~/.claude/ config from /host-configs/ to /home/node/.claude/.
+#   9. Copy ~/.emacs.d/ if present (best-effort).
+#   10. Create the conda env from the staged environment.yml.
+#   11. pip install auxiliary projects + the editable package.
+#   12. Install git hooks (pre-commit, pre-push, post-commit, post-checkout).
+#
+# Idempotency: steps 1-4 short-circuit when state already matches the
+# post-condition; steps 7-9 are best-effort; 10-11 overwrite the conda env
+# without prompting; 12 is idempotent by design.
+
+set -euo pipefail
+
+SANDBOX_REMOTE=/sandbox-remote
+WORKSPACE=/workspace
+
+# ─── ralph-toolkit: per-project knobs ────────────────────────────────────────
+# CONDA_ENV / DOTFOLDER_BASENAME come from hpc/ralph.conf (which sources
+# hpc/project.conf) AFTER the clone — resolved post-cd below. CONDA_ENV is
+# deliberately NOT pre-set here: project.conf uses `CONDA_ENV="${CONDA_ENV:-…}"`,
+# so any value set before sourcing it would shadow the canonical project.conf
+# name (the bug where an install-time --conda-env disagreeing with project.conf
+# pinned the wrong env). DOTFOLDER_BASENAME's render default is harmless (it is
+# not re-defaulted by project.conf), so it can carry the rendered value early.
+DOTFOLDER_BASENAME="${DOTFOLDER_BASENAME:-__DOTFOLDER_BASENAME__}"
+
+# ── 1. Clone from the bind-mounted bare into the fresh /workspace volume ─────
+if [ ! -d "$WORKSPACE/.git" ]; then
+    if [ ! -d "$SANDBOX_REMOTE" ]; then
+        echo "ERROR: /sandbox-remote not mounted; bare repo not reachable." >&2
+        echo "  Verify .devcontainer/devcontainer.json mounts list and rerun." >&2
+        exit 1
+    fi
+    git clone --quiet "$SANDBOX_REMOTE" "$WORKSPACE"
+fi
+
+cd "$WORKSPACE"
+
+# Now that the clone exists, resolve knobs from the repo's own ralph.conf
+# (which sources hpc/project.conf — the canonical CONDA_ENV source). Order:
+# explicit RALPH_CONDA_ENV override → project.conf-derived CONDA_ENV_NAME →
+# project.conf CONDA_ENV → rendered install-time default (last resort).
+[ -f "$WORKSPACE/hpc/ralph.conf" ] && . "$WORKSPACE/hpc/ralph.conf"
+CONDA_ENV="${RALPH_CONDA_ENV:-${CONDA_ENV_NAME:-${CONDA_ENV:-__CONDA_ENV__}}}"
+DOTFOLDER_BASENAME="${DOTFOLDER_BASENAME}"
+
+# ── 3. Refuse if origin is already misconfigured on an existing clone ────────
+current_origin="$(git config --get remote.origin.url 2>/dev/null || echo)"
+if [ -n "$current_origin" ] && [ "$current_origin" != "$SANDBOX_REMOTE" ]; then
+    echo "ERROR: /workspace exists with origin=$current_origin (expected $SANDBOX_REMOTE)." >&2
+    echo "  Recreate the container to re-clone: Command Palette → Rebuild Container." >&2
+    exit 1
+fi
+
+# ── 4. Pin origin to /sandbox-remote (idempotent) ────────────────────────────
+git remote set-url origin "$SANDBOX_REMOTE" 2>/dev/null || \
+    git remote add origin "$SANDBOX_REMOTE"
+
+# ── 5-6. Git identity: never expose the real email per ~/.claude/CLAUDE.md ──
+git config --local user.email "16329959+jjleewustledu@users.noreply.github.com"
+git config --local user.name  "John Lee (sandbox)"
+
+# ── 7. Project dotfolder symlink (~/<DOTFOLDER_BASENAME> → staged copy) ──────
+if [ -n "${DOTFOLDER_BASENAME:-}" ] && [ -d "/host-configs/${DOTFOLDER_BASENAME}" ]; then
+    ln -sfn "/host-configs/${DOTFOLDER_BASENAME}" "/home/node/${DOTFOLDER_BASENAME}"
+fi
+if [ -d /host-configs/.brainsmash ]; then
+    ln -sfn /host-configs/.brainsmash /home/node/.brainsmash
+fi
+
+# ── 8. Claude config (best-effort) ───────────────────────────────────────────
+if [ -d /host-configs/.claude ]; then
+    mkdir -p /home/node/.claude
+    cp -a /host-configs/.claude/. /home/node/.claude/ 2>/dev/null || true
+fi
+
+# ── 9. Emacs config (best-effort) ────────────────────────────────────────────
+if [ -d /host-configs/.emacs.d ]; then
+    mkdir -p /home/node/.emacs.d
+    cp -a /host-configs/.emacs.d/. /home/node/.emacs.d/ 2>/dev/null || true
+fi
+
+# ── 10. Conda env (heavy; no cache volume per operator decision) ─────────────
+if [ -f /host-configs/environment.yml ]; then
+    conda env create -f /host-configs/environment.yml
+else
+    echo "WARNING: /host-configs/environment.yml missing; skipping conda env create" >&2
+fi
+
+# ── 11. Editable installs: auxiliary projects + main package ─────────────────
+# Auxiliary projects are bind-mounted read-write at /home/node/auxiliary-projects/<name>/
+# from the host's ~/PycharmProjects/ tree (see devcontainer.json mounts list).
+# Edits made on the host are visible immediately; pip writes <pkg>.egg-info/
+# back into the host source tree.
+# Auxiliary installs are FAULT-TOLERANT: a single aux project with a broken or
+# unresolvable dependency (e.g. a pyproject pinning a git ref that no longer
+# exists) must NOT abort the whole container build — the aux projects are
+# convenience editable installs, not the project itself. Warn and continue.
+AUX_LIVE=/home/node/auxiliary-projects
+_aux_failures=""
+if [ -d "$AUX_LIVE" ]; then
+    for dir in "$AUX_LIVE"/*; do
+        if [ -d "$dir" ] && { [ -f "$dir/setup.py" ] || [ -f "$dir/pyproject.toml" ]; }; then
+            if ! conda run -n "$CONDA_ENV" pip install -e "$dir"; then
+                echo "WARNING: editable install of auxiliary project '$(basename "$dir")' failed; continuing (auxiliary, not the main package). Check its dependency spec." >&2
+                _aux_failures="${_aux_failures} $(basename "$dir")"
+            fi
+        fi
+    done
+fi
+[ -n "$_aux_failures" ] && echo "NOTE: auxiliary projects that failed to install:${_aux_failures}" >&2
+
+# The MAIN package install is REQUIRED — a failure here is a real build failure.
+conda run -n "$CONDA_ENV" pip install -e .
+
+# Install the git-hook tooling BY NAME — NOT via a project `.[dev]`/`.[test]`
+# extra. Project extras commonly pin private or cross-repo sibling packages
+# (not on PyPI) that cannot resolve in the firewalled sandbox and would abort
+# the build; and `conda env export --from-history` (how the sandbox env is
+# created) drops pip-tier deps. Without these, the base hooks' pytest (often
+# with --cov in addopts) and black/ruff invocations break. Override the set via
+# HOOK_TOOLING in hpc/ralph.conf. postCreate runs BEFORE the firewall
+# (postStartCommand), so PyPI is reachable here.
+# shellcheck disable=SC2086  # intentional word-splitting of the package list
+conda run -n "$CONDA_ENV" pip install ${HOOK_TOOLING:-pytest pytest-cov pytest-timeout black ruff}
+
+# ── 12. Install hooks (pre-commit, pre-push, post-commit, post-checkout) ─────
+bash scripts/install_hooks.sh
+
+# ── 13. Preflight readiness check (advisory) ─────────────────────────────────
+# Run the same battery the operator would run (or that supervisor.sh
+# --preflight delegates to). Treat any failure as a WARNING rather than a
+# hard error so a partially-configured container is still investigable —
+# the operator can `bash scripts/preflight_container.sh` again after
+# fixing whatever the warning surfaced. supervisor.sh itself enforces
+# the §5.1 startup integrity gates regardless, so a soft preflight here
+# does not weaken the actual safety boundary.
+if [ -x scripts/preflight_container.sh ]; then
+    if ! bash scripts/preflight_container.sh; then
+        echo "" >&2
+        echo "WARNING: preflight reported failures (see [FAIL] lines above)." >&2
+        echo "  The container is built; supervisor.sh will refuse to start until each" >&2
+        echo "  failing check is addressed. Re-run with: bash scripts/preflight_container.sh" >&2
+        echo "" >&2
+    fi
+fi

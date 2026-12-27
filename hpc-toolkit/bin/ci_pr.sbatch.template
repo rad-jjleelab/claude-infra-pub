@@ -1,0 +1,364 @@
+#!/bin/bash
+#SBATCH --job-name=ci_pr
+#SBATCH --output=logs/ci_pr_%j/console.log
+#SBATCH --error=logs/ci_pr_%j/console.log
+#SBATCH --time=00:45:00
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#
+# hpc-toolkit ci_pr.sbatch — Pattern A′ HPC PR CI gate (CPU shard).
+#
+# Runs $TEST_CMD (from hpc/project.conf) against the SHA exported by
+# hpc/ci_pr.sh. Posts pending → success|failure to GitHub via
+# hpc/post_pr_status.py. Project-specific extra gates (entropy scanners,
+# manifest validation, math-docstring lint, etc.) MAY live in a sibling
+# file `hpc/ci_pr_extras.sh` — when present, it is sourced near the end
+# of this script so its exit code factors into the overall verdict.
+#
+# IMPORTANT: --partition= / --account= are injected by hpc/submit.sh.
+# Do NOT add #SBATCH --partition / --account lines here.
+#
+# Expected environment from ci_pr.sh --export:
+#   CI_BRANCH  — feature branch name being gated (for log clarity)
+#   CI_SHA     — 40-char commit SHA to post statuses against
+#   CI_GH_REPO — <owner>/<repo> form for the gh API
+
+set -uo pipefail   # NOT -e: stage failures must NOT abort; we accumulate
+                   # the verdict in OVERALL.
+
+CI_BRANCH="${CI_BRANCH:?ERROR: CI_BRANCH not exported}"
+CI_SHA="${CI_SHA:?ERROR: CI_SHA not exported}"
+CI_GH_REPO="${CI_GH_REPO:?ERROR: CI_GH_REPO not exported}"
+export GH_REPO="$CI_GH_REPO"
+
+PROJECT_ROOT="$PWD"
+
+# >>> ci-build-identity: env (byte-identical in ci_pr.sbatch and ci_pr_gpu.sbatch)
+# Names exported INTO the job, recorded before config.sh sources the shared checkout's
+# project.conf. An isolated build (below) re-reads project.conf from the tree under
+# test, and only these explicit exports may outrank it (project.conf's documented
+# "the env always wins"; R1 fix round 3).
+_CI_JOB_EXPORTS=" $(compgen -e | tr '\n' ' ')"
+# <<< ci-build-identity: env
+
+# Source hpc/config.sh (which sources project.conf) for CONDA_PREFIX_HPC,
+# CONDA_ENV, TEST_CMD, etc.
+# shellcheck disable=SC1091
+. "${PROJECT_ROOT}/hpc/config.sh"
+
+LOG_DIR="${PROJECT_ROOT}/logs/ci_pr_${SLURM_JOB_ID:-local}"
+mkdir -p "$LOG_DIR"
+
+# Ensure `gh` is on PATH (operator's gh binary lives at ~/.local/bin/gh). This must
+# precede EVERY status post, including the could-not-run posts below that fire
+# before conda: without it post_pr_status.py finds no gh, nothing reaches GitHub,
+# and the MacBook's "pending" stands forever (R1 fix round 2).
+export PATH="$HOME/.local/bin:$PATH"
+
+CI_JOB_KIND="ci_pr"
+# A function, because an isolated build re-derives it from the tree under test's project.conf.
+_ci_status_context() { printf '%s\n' "${BRANCH_PROTECTION_CONTEXT:-hpc-ci}"; }
+CI_STATUS_CONTEXT="$(_ci_status_context)"
+
+echo "===== hpc/ci_pr.sbatch ====="
+echo "  job_id:    ${SLURM_JOB_ID:-local}"
+echo "  branch:    ${CI_BRANCH}"
+echo "  sha:       ${CI_SHA}"
+echo "  repo:      ${CI_GH_REPO}"
+echo "  cluster:   $(hostname -f 2>/dev/null || hostname)"
+echo "  conda:     ${CONDA_ENV} @ ${CONDA_PREFIX_HPC}"
+echo "  started:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo
+
+# >>> ci-build-identity: setup (byte-identical in ci_pr.sbatch and ci_pr_gpu.sbatch;
+#     tests/test_ci_pr_origin_binding.sh enforces it)
+# The terminal status is posted against CI_SHA, so the tree under test MUST be CI_SHA:
+# testing any other tree and posting success/failure is a FALSE verdict on CI_SHA.
+# ci_pr.sh pins what the cluster receives (push.sh --integration-sha), but the deploy
+# checkout is SHARED and every branch push to this cluster resets it (post-receive).
+# If it is not at CI_SHA now, build CI_SHA in a per-job detached worktree (asst's
+# _ci_prolog.sh model, which idif2026 applies to every job). Do NOT just error: a
+# re-run of the gate for the same sha is a no-op push that fires no post-receive, so
+# the shared checkout would stay put and every re-run would error again (R1 fix
+# round 2). Only "CI_SHA cannot be materialised here" is COULD-NOT-RUN (state=error,
+# exit 2). CI_SRC_ROOT is the tree under test; PROJECT_ROOT stays the shared checkout,
+# which keeps logs/ (they must outlive the per-job worktree).
+CI_SRC_ROOT="$PROJECT_ROOT"
+CI_ISOLATED=0
+_ci_head="$(git -C "$PROJECT_ROOT" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+if [[ "$_ci_head" != "$CI_SHA" ]]; then
+  echo "NOTE: shared checkout HEAD ${_ci_head:-<unknown>} != CI_SHA ${CI_SHA}; building CI_SHA in a per-job worktree." >&2
+  if ! git -C "$PROJECT_ROOT" cat-file -e "${CI_SHA}^{commit}" 2>/dev/null \
+     && [[ -d "${PROJECT_ROOT}.git" ]]; then
+    # The bare repo beside the checkout (setup_remotes.sh) received the sha from
+    # push.sh. Fetch it by name (protocol v2); an older server that refuses a sha
+    # want still serves its branch heads, into a private namespace.
+    git -C "$PROJECT_ROOT" fetch --quiet "${PROJECT_ROOT}.git" "$CI_SHA" >>"${LOG_DIR}/worktree.log" 2>&1 \
+      || git -C "$PROJECT_ROOT" fetch --quiet "${PROJECT_ROOT}.git" '+refs/heads/*:refs/ci-bare/*' >>"${LOG_DIR}/worktree.log" 2>&1 \
+      || true
+  fi
+  CI_JOB_DIR="$(dirname "$PROJECT_ROOT")/ci_runs/$(basename "$PROJECT_ROOT")_${CI_JOB_KIND}_${SLURM_JOB_ID:-local$$}"
+  git -C "$PROJECT_ROOT" worktree prune >>"${LOG_DIR}/worktree.log" 2>&1 || true
+  if git -C "$PROJECT_ROOT" cat-file -e "${CI_SHA}^{commit}" 2>/dev/null \
+     && mkdir -p "$(dirname "$CI_JOB_DIR")" \
+     && git -C "$PROJECT_ROOT" worktree add --detach --force "$CI_JOB_DIR" "$CI_SHA" >>"${LOG_DIR}/worktree.log" 2>&1; then
+    CI_SRC_ROOT="$CI_JOB_DIR"
+    CI_ISOLATED=1
+    trap 'git -C "$PROJECT_ROOT" worktree remove --force "$CI_JOB_DIR" >/dev/null 2>&1 || rm -rf "$CI_JOB_DIR"' EXIT
+    echo "  isolated:  ${CI_SRC_ROOT} @ ${CI_SHA:0:8}"
+    # project.conf (TEST_CMD, TEST_CMD_GPU, PYTHON_PKG, CONDA_ENV, the status context, …)
+    # belongs to the commit under test when that commit carries one. config.sh already
+    # sourced the SHARED checkout's copy, and project.conf assigns VAR="${VAR:-default}",
+    # so re-sourcing alone kept the shared (another branch's) values and posted their
+    # verdict on CI_SHA (R1 fix round 3, verifier major). Unset every key either copy
+    # assigns, except names exported into the job, then source the tree's copy. Host
+    # infrastructure (config.sh: conda prefix, cluster) stays the checkout's.
+    if [[ -f "${CI_SRC_ROOT}/hpc/project.conf" ]]; then
+      for _ci_k in $(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' \
+                       "${PROJECT_ROOT}/hpc/project.conf" "${CI_SRC_ROOT}/hpc/project.conf" 2>/dev/null | sort -u); do
+        case "$_ci_k" in PROJECT_ROOT|LOG_DIR|PATH|HOME|CI_*|_*) continue ;; esac
+        case "$_CI_JOB_EXPORTS" in *" ${_ci_k} "*) ;; *) unset "$_ci_k" ;; esac
+      done
+      # shellcheck disable=SC1091
+      . "${CI_SRC_ROOT}/hpc/project.conf"
+      CI_STATUS_CONTEXT="$(_ci_status_context)"
+      echo "  conf:      hpc/project.conf of ${CI_SHA:0:8} (the tree under test)"
+    else
+      echo "  conf:      ${CI_SHA:0:8} carries no hpc/project.conf; using the checkout's copy (not part of the commit)"
+    fi
+  else
+    echo "ERROR: cannot build CI_SHA ${CI_SHA} here: not in the cluster checkout's object store, or worktree add failed (see ${LOG_DIR}/worktree.log)." >&2
+    _ci_prc=0
+    python3 "${PROJECT_ROOT}/hpc/post_pr_status.py" \
+      --sha "$CI_SHA" --state error --context "$CI_STATUS_CONTEXT" \
+      --description "could not run: ${CI_SHA:0:8} not on the cluster; re-run hpc/ci_pr.sh (it re-delivers the sha)" \
+      --repo "$CI_GH_REPO" || _ci_prc=$?
+    [[ "$_ci_prc" -eq 0 ]] || echo "WARNING: state=error NOT posted (post_pr_status.py rc=${_ci_prc}); GitHub keeps its last state" >&2
+    exit 2
+  fi
+fi
+cd "$CI_SRC_ROOT" || exit 2
+# <<< ci-build-identity: setup
+
+# ── Activate conda ────────────────────────────────────────────────────────────
+
+# shellcheck disable=SC1091
+if [[ -f "${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh"
+else
+  echo "ERROR: conda not found at ${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh" >&2
+  python3 "${PROJECT_ROOT}/hpc/post_pr_status.py" \
+    --sha "$CI_SHA" --state error --context "$CI_STATUS_CONTEXT" \
+    --description "conda missing on $(hostname)" --repo "$CI_GH_REPO" || true
+  exit 1
+fi
+conda activate "${CONDA_ENV}"
+
+# Refresh the editable install — only if not already pointed at PROJECT_ROOT.
+# Modern pip (>=21.3) reports `Editable project location: <PATH>` for PEP 660
+# editable installs. When that field matches PROJECT_ROOT, the env already
+# resolves imports from the working tree and a reinstall is pure waste —
+# and worse, the uninstall step that pip runs first can deadlock on shared
+# filesystem locks (CHPC job 6933442 hung 30+ min on this exact path before
+# the toolkit fix landed).
+_already_editable=0
+if [ "$CI_ISOLATED" -eq 1 ]; then
+  # Never repoint the SHARED env's editable install at a per-job worktree that is
+  # deleted at exit (other jobs import through it). Put the tree under test first on
+  # sys.path instead (layout-aware), as asst's _ci_prolog.sh does.
+  if [ -d "${CI_SRC_ROOT}/src" ]; then
+    export PYTHONPATH="${CI_SRC_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+  else
+    export PYTHONPATH="${CI_SRC_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+  fi
+  _already_editable=1
+  echo "  isolated build: PYTHONPATH=${PYTHONPATH}; skipping pip install -e" > "${LOG_DIR}/install.log"
+elif [ -n "${PYTHON_PKG:-}" ] \
+   && pip show "${PYTHON_PKG}" 2>/dev/null \
+        | grep -qE "^Editable project location: ${PROJECT_ROOT}$"; then
+  _already_editable=1
+fi
+if [ "$CI_ISOLATED" -eq 1 ]; then
+  :   # handled above
+elif [ "$_already_editable" -eq 1 ]; then
+  echo "  ${PYTHON_PKG} already editable-installed at ${PROJECT_ROOT}; skipping pip install -e" \
+       > "${LOG_DIR}/install.log"
+else
+  pip install -e "${PROJECT_ROOT}" > "${LOG_DIR}/install.log" 2>&1 || {
+    # A transient editable-install failure (flaky compute node's pip or
+    # build-isolation fetch) must NOT red the build: the env is already
+    # provisioned with runtime deps, so all that is missing is the package on
+    # sys.path. Fall through to PYTHONPATH (layout-aware: src-layout uses src/,
+    # flat layout uses PROJECT_ROOT) and let TEST_CMD run — a genuine import
+    # failure then surfaces as a normal TEST_CMD failure with the real signal.
+    # (Projects whose pytest config sets `pythonpath` get the same effect for
+    # the runner directly.)
+    echo "WARNING: pip install -e failed; falling back to PYTHONPATH (see ${LOG_DIR}/install.log)" >&2
+    if [ -d "${PROJECT_ROOT}/src" ]; then
+      export PYTHONPATH="${PROJECT_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+    else
+      export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+    fi
+  }
+fi
+
+# (Build identity is settled above, before conda: see "ci-build-identity: setup".
+# Project hooks below are read from CI_SRC_ROOT, the tree under test.)
+
+# ── Pre-test project setup (private deps / fixtures) — runs BEFORE TEST_CMD ────
+# Symmetric to hpc/ci_pr_extras.sh (post-test). A project may ship
+# hpc/ci_pr_presetup.sh for setup the tests need at import time — e.g.
+# editable-installing a private dependency not on PyPI. Sourced (can export env /
+# mutate the conda env in place). A non-zero return aborts before TEST_CMD.
+# Absent → no-op.
+if [ -f "${CI_SRC_ROOT}/hpc/ci_pr_presetup.sh" ]; then
+  echo "----- running hpc/ci_pr_presetup.sh (pre-test setup) -----"
+  # shellcheck source=../ci_pr_presetup.sh
+  . "${CI_SRC_ROOT}/hpc/ci_pr_presetup.sh"
+  PRESETUP_RC=$?
+  if [ "${PRESETUP_RC:-0}" -ne 0 ]; then
+    echo "  FAIL  ci_pr_presetup.sh rc=${PRESETUP_RC} — pre-test setup failed; aborting before TEST_CMD" >&2
+    exit "${PRESETUP_RC}"
+  fi
+  echo "  ok  ci_pr_presetup.sh"
+fi
+
+# ── Run the project's test command ────────────────────────────────────────────
+# TEST_CMD is a single shell-word from hpc/project.conf (e.g.
+# `pytest -m "unit" -q`). bash -c "$TEST_CMD" parses the quoting correctly;
+# eval would also work but is more error-prone with operator-supplied strings.
+
+# docs-only fast-path: if the diff vs the default branch touches only docs
+# (hpc/docs_only.sh), skip the heavy TEST_CMD — there is no code to exercise.
+# Per-project doc gates (if any) still run via hpc/ci_pr_extras.sh below. Falls
+# through to the full test command if no base ref resolves on the compute node.
+DOCS_ONLY=0
+_DBR="${DEFAULT_BRANCH:-main}"
+for _base in "origin/${_DBR}" "${_DBR}"; do
+  if git rev-parse --verify -q "${_base}" >/dev/null 2>&1; then
+    if [ -x "${CI_SRC_ROOT}/hpc/docs_only.sh" ] \
+       && bash "${CI_SRC_ROOT}/hpc/docs_only.sh" "${_base}" "${CI_SHA}"; then
+      DOCS_ONLY=1
+    fi
+    break
+  fi
+done
+
+if [[ $DOCS_ONLY -eq 1 ]]; then
+  echo "----- docs-only diff: skipping TEST_CMD (no code changed) -----"
+  TEST_CMD="(skipped: docs-only fast-path)"
+  TEST_RC=0
+  TEST_ELAPSED=0
+  : > "${LOG_DIR}/test.log"
+else
+  echo "----- running TEST_CMD -----"
+  echo "  cmd: ${TEST_CMD}"
+  TEST_STARTED=$(date +%s)
+  bash -c "${TEST_CMD}" > "${LOG_DIR}/test.log" 2>&1
+  TEST_RC=$?
+  TEST_ELAPSED=$(( $(date +%s) - TEST_STARTED ))
+fi
+
+if [[ $TEST_RC -eq 0 ]]; then
+  echo "  ok  TEST_CMD passed in ${TEST_ELAPSED}s"
+else
+  echo "  FAIL  TEST_CMD rc=${TEST_RC} after ${TEST_ELAPSED}s — see ${LOG_DIR}/test.log"
+  tail -40 "${LOG_DIR}/test.log" | sed 's/^/    /'
+fi
+
+OVERALL=$TEST_RC
+FAILED_STAGES=()
+[[ $TEST_RC -ne 0 ]] && FAILED_STAGES+=("test_cmd")
+
+# ── Optional project-specific extras (entropy scanners, manifest validation, …)
+# Project may provide hpc/ci_pr_extras.sh that runs additional gates against
+# the same shell environment. Its exit code is added to OVERALL.
+
+if [ -f "${CI_SRC_ROOT}/hpc/ci_pr_extras.sh" ]; then
+  echo "----- running hpc/ci_pr_extras.sh -----"
+  # shellcheck source=../ci_pr_extras.sh
+  . "${CI_SRC_ROOT}/hpc/ci_pr_extras.sh"
+  EXTRAS_RC=$?
+  if [[ $EXTRAS_RC -ne 0 ]]; then
+    echo "  FAIL  ci_pr_extras.sh rc=${EXTRAS_RC}"
+    OVERALL=$EXTRAS_RC
+    FAILED_STAGES+=("extras")
+  else
+    echo "  ok  ci_pr_extras.sh passed"
+  fi
+fi
+
+# >>> ci-build-identity: recheck (byte-identical in both templates)
+# A branch push to this cluster DURING the job resets the shared checkout under the
+# tests (post-receive `reset --hard`), so the run tested a mixed or other tree. That
+# is COULD-NOT-RUN, never success/failure (R1 fix round 2). A per-job worktree is
+# private, so this fires only when CI_SRC_ROOT is the shared checkout. Not detected:
+# a move that returns to CI_SHA before this line (A→B→A); an always-isolated build
+# (R2) closes that. A re-run recovers: the checkout is no longer at CI_SHA, so the
+# re-run isolates.
+CI_IDENTITY_LOST=0
+_ci_end_head="$(git -C "$CI_SRC_ROOT" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+if [[ "$_ci_end_head" != "$CI_SHA" ]]; then
+  CI_IDENTITY_LOST=1
+  echo "ERROR: checkout moved mid-job: HEAD ${_ci_end_head:-<unknown>} != CI_SHA ${CI_SHA}; the test verdict is void." >&2
+fi
+# <<< ci-build-identity: recheck
+# Could-not-run outranks any test verdict (exit 2, like the setup refusal).
+[[ $CI_IDENTITY_LOST -eq 1 ]] && OVERALL=2
+
+# ── Write summary.json ────────────────────────────────────────────────────────
+
+python3 - <<PY > "${LOG_DIR}/summary.json"
+import json
+data = {
+    "branch": "${CI_BRANCH}",
+    "sha": "${CI_SHA}",
+    "job_id": "${SLURM_JOB_ID:-local}",
+    "cluster_host": "$(hostname -f 2>/dev/null || hostname)",
+    "test_cmd": ${TEST_CMD@Q},
+    "test_rc": ${TEST_RC},
+    "test_elapsed_s": ${TEST_ELAPSED},
+    "overall_rc": ${OVERALL},
+    "isolated_worktree": ${CI_ISOLATED},
+    "identity_lost_mid_job": ${CI_IDENTITY_LOST},
+    "failed_stages": [$(printf '"%s",' "${FAILED_STAGES[@]}" | sed 's/,$//')],
+}
+print(json.dumps(data, indent=2))
+PY
+
+echo
+echo "===== summary ====="
+cat "${LOG_DIR}/summary.json"
+echo
+
+# ── Post terminal status to GitHub ────────────────────────────────────────────
+
+if [[ $CI_IDENTITY_LOST -eq 1 ]]; then
+  STATE="error"
+  DESC="could not run: checkout moved mid-job (HEAD ${_ci_end_head:0:8} != ${CI_SHA:0:8}); re-run hpc/ci_pr.sh"
+elif [[ $OVERALL -eq 0 ]]; then
+  STATE="success"
+  DESC="all stages passed"
+else
+  STATE="failure"
+  F=${#FAILED_STAGES[@]}
+  DESC="${F} stage(s) failed: ${FAILED_STAGES[*]:0:3}"
+fi
+
+python3 "${PROJECT_ROOT}/hpc/post_pr_status.py" \
+  --sha "$CI_SHA" \
+  --state "$STATE" \
+  --context "$CI_STATUS_CONTEXT" \
+  --description "$DESC" \
+  --repo "$CI_GH_REPO" || {
+    echo "WARNING: post_pr_status.py failed; status not updated on GitHub" >&2
+}
+
+echo "===== finished ====="
+echo "  ended:     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "  verdict:   ${STATE}"
+echo "  log_dir:   ${LOG_DIR}"
+exit "$OVERALL"

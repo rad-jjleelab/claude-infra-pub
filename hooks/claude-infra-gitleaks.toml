@@ -1,0 +1,37 @@
+# claude-infra-gitleaks.toml — gitleaks config for claude-infra's pre-push gate
+# (hooks/claude-infra-pre-push runs `gitleaks git` over the pushed range and `gitleaks dir` over the
+# pushed tree with --config <this file>). Tracked, so the gate does not depend on the user overlay
+# at ~/.config/git/gitleaks.toml; the three strict rules below mirror that overlay.
+# Email, Claude-account, session and subject-label patterns are NOT gitleaks rules: the gate's own
+# mandate scan handles them, including commit messages, which gitleaks never reads.
+title = "claude-infra pre-push gate"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aws-access-key-id-strict"
+description = "AWS Access Key ID (context-free)"
+regex = '''\b(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b'''
+
+[[rules]]
+id = "anthropic-api-key-strict"
+description = "Anthropic API key"
+regex = '''sk-ant-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "openai-key-strict"
+description = "OpenAI API key"
+regex = '''\bsk-(proj-)?[A-Za-z0-9]{20,}\b'''
+keywords = ["sk-"]
+
+# The four reviewed false positives of .gitleaksignore, expressed so `gitleaks dir` honours them
+# too (dir-mode fingerprints carry no commit and shift with every edit): `generic-api-key` firing
+# on pipe-delimited KEY=value result schemas in slash-command documentation.
+[[allowlists]]
+description = "RESULT=/REFUSE= key schemas in worktree slash-command docs"
+condition = "AND"
+paths = ['''(^|/)commands/worktree-(pop|close)\.md$''']
+regexTarget = "line"
+regexes = ['''^\s*Keys?: `[A-Z_]+=''']

@@ -1,0 +1,191 @@
+#!/bin/bash
+#SBATCH --job-name=ci_nightly
+#SBATCH --output=logs/ci_nightly_%j/console.log
+#SBATCH --error=logs/ci_nightly_%j/console.log
+#SBATCH --time=02:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#
+# hpc-toolkit ci_nightly.sbatch — Pattern A′ HPC nightly suite.
+#
+# Comprehensive companion to the PR gate (hpc/ci_pr.sbatch). Nightly runs the
+# project's NIGHTLY_TEST_CMD (hpc/project.conf; default = full pytest discovery
+# with no marker filter), so tests that the PR gate's marker-scoped TEST_CMD
+# skips — regression suites, smoke tests, anything added without a marker —
+# are still covered on a daily cadence.
+#
+# Submitted by hpc/ci_nightly_trigger.sh (SHA-throttled launchd agent) against
+# the default branch's tip. Posts a terminal commit status to GitHub under the
+# context ${NIGHTLY_STATUS_CONTEXT:-hpc-ci-nightly} (distinct from `hpc-ci` so
+# the PR gate / branch protection stays independent) — best-effort: skipped if
+# GH_REPO is unset or hpc/post_pr_status.py is absent.
+#
+# IMPORTANT: --partition= / --account= are injected by hpc/submit.sh.
+# Do NOT add #SBATCH --partition / --account lines here.
+
+set -uo pipefail   # NOT -e: a stage failure must NOT abort; the verdict is
+                   # accumulated in OVERALL.
+
+PROJECT_ROOT="$PWD"
+
+# Source hpc/config.sh (which sources project.conf) for CONDA_PREFIX_HPC,
+# CONDA_ENV, PYTHON_PKG, GH_REPO, NIGHTLY_TEST_CMD, etc.
+# shellcheck disable=SC1091
+. "${PROJECT_ROOT}/hpc/config.sh"
+
+# Nightly runs against the checked-out tip; the trigger does not export CI_SHA,
+# so resolve it here for log clarity and status posting.
+: "${CI_SHA:=$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
+: "${CI_BRANCH:=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "${DEFAULT_BRANCH:-main}")}"
+export CI_SHA CI_BRANCH
+NIGHTLY_SHA="$CI_SHA"
+NIGHTLY_BRANCH="$CI_BRANCH"
+
+LOG_DIR="${PROJECT_ROOT}/logs/ci_nightly_${SLURM_JOB_ID:-local}"
+mkdir -p "$LOG_DIR"
+
+echo "===== hpc/ci_nightly.sbatch ====="
+echo "  job_id:    ${SLURM_JOB_ID:-local}"
+echo "  branch:    ${NIGHTLY_BRANCH}"
+echo "  sha:       ${NIGHTLY_SHA}"
+echo "  cluster:   $(hostname -f 2>/dev/null || hostname)"
+echo "  conda:     ${CONDA_ENV} @ ${CONDA_PREFIX_HPC}"
+echo "  started:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo
+
+# ── Activate conda ────────────────────────────────────────────────────────────
+
+# shellcheck disable=SC1091
+if [[ -f "${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh"
+else
+  echo "ERROR: conda not found at ${CONDA_PREFIX_HPC}/etc/profile.d/conda.sh" >&2
+  exit 1
+fi
+conda activate "${CONDA_ENV}"
+
+# Ensure `gh` is on PATH (operator's gh binary lives at ~/.local/bin/gh).
+export PATH="$HOME/.local/bin:$PATH"
+
+# Refresh the editable install — only if not already pointed at PROJECT_ROOT.
+# A redundant reinstall is pure waste and can deadlock pip's uninstall step on
+# shared-filesystem locks (see the toolkit ci_pr.sbatch note).
+_already_editable=0
+if [ -n "${PYTHON_PKG:-}" ] \
+   && pip show "${PYTHON_PKG}" 2>/dev/null \
+        | grep -qE "^Editable project location: ${PROJECT_ROOT}$"; then
+  _already_editable=1
+fi
+if [ "$_already_editable" -eq 1 ]; then
+  echo "  ${PYTHON_PKG} already editable-installed at ${PROJECT_ROOT}; skipping pip install -e" \
+       > "${LOG_DIR}/install.log"
+else
+  pip install -e "${PROJECT_ROOT}" > "${LOG_DIR}/install.log" 2>&1 || {
+    echo "WARNING: pip install -e failed; falling back to PYTHONPATH (see ${LOG_DIR}/install.log)" >&2
+    if [ -d "${PROJECT_ROOT}/src" ]; then
+      export PYTHONPATH="${PROJECT_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+    else
+      export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+    fi
+  }
+fi
+
+# ── Stage runner ──────────────────────────────────────────────────────────────
+
+declare -A STAGE_RC
+declare -a STAGE_ORDER
+
+run_stage() {
+  local name="$1"; shift
+  local logfile="${LOG_DIR}/stage_${name}.log"
+  STAGE_ORDER+=("$name")
+  echo "----- stage: ${name} -----"
+  echo "  cmd: $*"
+  local started; started=$(date +%s)
+  "$@" >> "$logfile" 2>&1
+  local rc=$?
+  local ended; ended=$(date +%s)
+  STAGE_RC[$name]=$rc
+  local elapsed=$((ended - started))
+  if [[ $rc -eq 0 ]]; then
+    echo "  ok  ${name} passed in ${elapsed}s"
+  else
+    echo "  FAIL  ${name} rc=${rc} after ${elapsed}s — see ${logfile}"
+    tail -40 "$logfile" | sed 's/^/    /' | tee -a "${LOG_DIR}/console.log" >/dev/null
+  fi
+}
+
+# ── Stages — comprehensive companion to hpc/ci_pr.sbatch ──────────────────────
+# NIGHTLY_TEST_CMD (hpc/project.conf) defaults to full pytest discovery with no
+# marker filter, so tests omitting the PR gate's marker are still exercised.
+# bash -c parses the operator-supplied quoting correctly.
+run_stage all-tests bash -c "${NIGHTLY_TEST_CMD:-pytest -q}"
+
+# ── Compute overall verdict ──────────────────────────────────────────────────
+
+OVERALL=0
+FAILED_STAGES=()
+for name in "${STAGE_ORDER[@]}"; do
+  rc="${STAGE_RC[$name]}"
+  if [[ "$rc" != "0" ]]; then
+    OVERALL=1
+    FAILED_STAGES+=("$name")
+  fi
+done
+
+# JSON-serialize stage results.
+python3 - <<PY > "${LOG_DIR}/summary.json"
+import json
+data = {
+  "kind": "ci_nightly",
+  "branch": "${NIGHTLY_BRANCH}",
+  "sha":    "${NIGHTLY_SHA}",
+  "job_id": "${SLURM_JOB_ID:-local}",
+  "cluster_host": "$(hostname -f 2>/dev/null || hostname)",
+  "overall_rc": ${OVERALL},
+  "failed_stages": [$(printf '"%s",' "${FAILED_STAGES[@]}" | sed 's/,$//')],
+  "stages": {
+$(for name in "${STAGE_ORDER[@]}"; do
+    echo "    \"${name}\": ${STAGE_RC[$name]},"
+  done | sed '$s/,$//')
+  }
+}
+print(json.dumps(data, indent=2))
+PY
+
+echo
+echo "===== ci_nightly summary ====="
+cat "${LOG_DIR}/summary.json"
+echo
+
+# ── Post terminal status to GitHub (best-effort, distinct context) ────────────
+# Skipped when GH_REPO is unset/placeholder or post_pr_status.py is absent.
+_CTX="${NIGHTLY_STATUS_CONTEXT:-hpc-ci-nightly}"
+if [[ -n "${GH_REPO:-}" && "${GH_REPO}" != "__GH_REPO__" \
+      && -f "${PROJECT_ROOT}/hpc/post_pr_status.py" ]]; then
+  if [[ $OVERALL -eq 0 ]]; then
+    STATE="success"; DESC="nightly: all stages passed"
+  else
+    STATE="failure"; DESC="nightly: failed: ${FAILED_STAGES[*]:0:3}"
+  fi
+  python3 "${PROJECT_ROOT}/hpc/post_pr_status.py" \
+    --sha "$NIGHTLY_SHA" --state "$STATE" --context "$_CTX" \
+    --description "$DESC" --repo "$GH_REPO" || \
+    echo "WARNING: post_pr_status.py failed; ${_CTX} not updated on GitHub" >&2
+else
+  echo "  (skipping GitHub status post: GH_REPO unset/placeholder or post_pr_status.py absent)"
+fi
+
+echo
+if [[ $OVERALL -eq 0 ]]; then
+  echo "ok  ci_nightly: all stages passed"
+else
+  echo "FAIL  ci_nightly: failed stages: ${FAILED_STAGES[*]}"
+fi
+echo "  ended:     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "  log_dir:   ${LOG_DIR}"
+
+exit $OVERALL
