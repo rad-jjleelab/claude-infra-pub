@@ -624,7 +624,7 @@ advisory rule ("the primary stays on main", analytic_signal_sst
 | `worktree-push.sh` | `/worktree-push` | exit 8 while the primary is off default (a new seat would inherit the stray branch as its base) | `--allow-primary-off-default` |
 | `worktree-land.sh` | `/worktree-land` | `REFUSE=primary_off_default`, exit 24 (landing runs `$PRIMARY/hpc` helpers) | none; fix the primary |
 | `install.sh` | adoption | refuses to install into a clone that is off the default branch | `--allow-primary-off-default` |
-| `~/.claude/bin/guard_bash_seat.py` | PreToolUse hook (Bash, Edit, Write, MultiEdit, NotebookEdit) | blocks git writes, redirects and file edits aimed at a worktree whose session lock belongs to another live session; blocks shared-config writes (`git remote add/set-url/…`, `git config` without `--worktree`) from a secondary | launch the session with `CLAUDE_SEAT_GUARD=off`, or the operator runs it with `!` |
+| `~/.claude/bin/guard_bash_seat.py` | PreToolUse hook (Bash, Edit, Write, MultiEdit, NotebookEdit), **opt-in**: active only where the operator adds it to `~/.claude/settings.json` | blocks git writes, redirects and file edits aimed at a worktree whose session lock belongs to another live session; blocks shared-config writes (`git remote add/set-url/…`, `git config` without `--worktree`) from a secondary | launch the session with `CLAUDE_SEAT_GUARD=off`, or the operator runs it with `!` |
 
 Moving an off-default primary back (no work lost): `git switch main && git pull --ff-only
 origin main` in the primary, then `git worktree add ../<repo>-<branch> <branch>` for the stray
