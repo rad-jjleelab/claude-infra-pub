@@ -124,11 +124,17 @@ makes every landing re-trigger `hpc-ci` on every open PR.
 seats and reaches `main` by PR. A seat never writes into another seat's worktree
 (`git -C <other> …`, `cd <other> && …`, Edit/Write there) and a secondary never changes shared
 git config (remotes, `git config` without `--worktree`); ask the owning session via
-SendMessage, or the operator. Enforced by `hpc/primary_branch_guard.sh` and the PreToolUse
-guard `~/.claude/bin/guard_bash_seat.py`; details in the toolkit reference § "Seat discipline guards".
-**New projects start with `/project-init`** (Pattern A′ from the first commit), and every
-session opens with a `pattern-a-doctor.sh` block (SessionStart hook): act on any ⛔ it reports
-before other work. Spec: claude-infra `specs/SPEC_pattern_a_onboarding.md`.
+SendMessage, or the operator. Enforced by `hpc/primary_branch_guard.sh`. The PreToolUse guard
+`~/.claude/bin/guard_bash_seat.py` adds a tool-time check, but only once the operator installs
+it as a hook in `~/.claude/settings.json`; without it, keep to the rule by hand. Details in the
+toolkit reference § "Seat discipline guards".
+**New projects start with `/project-init`** (Pattern A′ from the first commit). The
+`pattern-a-doctor.sh` SessionStart hook is likewise opt-in. Where it is installed, every session
+opens with its block; otherwise run `~/.claude/bin/pattern-a-doctor.sh` by hand in a project.
+Either way, act on any ⛔ it reports before other work. Spec: `specs/SPEC_pattern_a_onboarding.md`.
+**Hooks are opt-in.** This repository ships the guards (`bin/guard_bash_exfil.py`,
+`bin/guard_bash_seat.py`) and the doctor, but installs no hook: which of them run is the
+operator's choice, recorded in `settings.json`, and a site file may say which are held.
 Toolkit reference: `~/.claude/docs/hpc-toolkit-reference.md`.
 
 ### CRITICAL: never run compute on an HPC login node — always squeue
